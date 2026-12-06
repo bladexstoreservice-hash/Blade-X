@@ -28,6 +28,7 @@ import {
   buildRobrunPanelPayload,
   buildRobrunPayload,
   buildSessionVariables,
+  formatAgeAndRemaining,
   formatSessionDuration,
   getEffectiveStatus,
   renderTemplate,
@@ -72,7 +73,6 @@ export interface RobrunStateSnapshot {
   endedAt: number | null;
   panelUrl: string | null;
   settings: RobrunSettings;
-  historyCount: number;
 }
 
 // ============================================================
@@ -141,7 +141,13 @@ function panelContentSignature(
   settings: RobrunSettings,
   session: RobrunSession,
   joinedCount: number,
+  now = Date.now(),
 ): string {
+  // Age/remaining are displayed in days + hours, so refresh when the
+  // rendered hour changes even if no other field changed.
+  const endAt = session.ended_at ?? (session.status === 'active' ? Math.min(now, session.expires_at) : session.expires_at);
+  const ageHours = Math.floor(Math.max(0, endAt - session.started_at) / 3_600_000);
+  const remainingHours = Math.floor(Math.max(0, session.expires_at - now) / 3_600_000);
   return JSON.stringify({
     s: session.id,
     st: session.status,
@@ -149,6 +155,8 @@ function panelContentSignature(
     e: session.expires_at,
     c: session.server_code,
     n: joinedCount,
+    ah: ageHours,
+    rh: remainingHours,
     t: settings.title,
     te: settings.title_emoji,
     d: settings.description,
@@ -352,6 +360,7 @@ async function startRobrunServerInner(
     return { ok: false, error: `تم إنشاء الجلسة لكن فشل نشر اللوحة: ${res.error}` };
   }
 
+  scheduleExpiryCheck(client, session);
   return { ok: true, data: { session: (await getRobrunSession(session.id)) ?? session, messageId: res.messageId } };
 }
 
@@ -379,6 +388,7 @@ async function endRobrunServerInner(
   if (!refresh.ok) {
     console.warn('[Robrun] ⚠️ end succeeded but panel refresh failed:', refresh.error);
   }
+  scheduleExpiryCheck(client, ended);
   return { ok: true, data: { session: ended } };
 }
 
@@ -417,6 +427,7 @@ async function restartRobrunServerInner(
     await endRobrunSession(session.id, 'ended', 'publish_failed');
     return { ok: false, error: `تم إنشاء الجلسة لكن فشل نشر اللوحة: ${res.error}` };
   }
+  scheduleExpiryCheck(client, session);
   return { ok: true, data: { session: (await getRobrunSession(session.id)) ?? session, messageId: res.messageId } };
 }
 
@@ -654,8 +665,6 @@ export async function getRobrunState(): Promise<RobrunStateSnapshot> {
     ? `https://discord.com/channels/${config.guildId}/${current.panel_channel_id}/${current.panel_message_id}`
     : null;
 
-  const historyCount = (await listRobrunSessions(config.guildId, 500)).length;
-
   return {
     now,
     status,
@@ -672,7 +681,60 @@ export async function getRobrunState(): Promise<RobrunStateSnapshot> {
     endedAt,
     panelUrl,
     settings,
-    historyCount,
+  };
+}
+
+export interface RobrunLiveState {
+  now: number;
+  status: EffectiveStatus;
+  session: RobrunSession | null;
+  joinedCount: number;
+  age: string;
+  remaining: string;
+  ageMs: number;
+  remainingMs: number;
+  statusText: string;
+  serverCode: string;
+  channelId: string | null;
+  panelUrl: string | null;
+  maxParticipants: number;
+}
+
+/**
+ * Lightweight snapshot for automatic dashboard polling.
+ * Read-only (no expiry writes): the effective status is derived from
+ * `expires_at`, so a session shows Expired the moment the window ends.
+ */
+export async function getRobrunLiveState(): Promise<RobrunLiveState> {
+  const now = Date.now();
+  const [settings, active] = await Promise.all([getRobrunSettings(), getActiveRobrunSession()]);
+  const session = active ?? (await getLatestRobrunSession()) ?? null;
+  const status = getEffectiveStatus(session, now);
+  const joinedCount = session ? await countRobrunParticipants(session.id) : 0;
+
+  const endAt = session?.ended_at ?? (status === 'active' ? now : session?.expires_at ?? now);
+  const ageMs = session ? Math.max(0, endAt - session.started_at) : 0;
+  const remainingMs = session ? Math.max(0, session.expires_at - now) : 0;
+  const times = formatAgeAndRemaining(ageMs, remainingMs);
+
+  const panelUrl = session?.panel_channel_id && session?.panel_message_id
+    ? `https://discord.com/channels/${config.guildId}/${session.panel_channel_id}/${session.panel_message_id}`
+    : null;
+
+  return {
+    now,
+    status,
+    session,
+    joinedCount,
+    age: times.age,
+    remaining: times.remaining,
+    ageMs,
+    remainingMs,
+    statusText: renderTemplate(settings.texts[`status_${status}`] ?? '', {}),
+    serverCode: session?.server_code || settings.server_code || '',
+    channelId: settings.channel_id,
+    panelUrl,
+    maxParticipants: settings.max_participants,
   };
 }
 
@@ -698,6 +760,25 @@ export async function getFullRobrunState(): Promise<{
 // ============================================================
 let scheduler: NodeJS.Timeout | null = null;
 let schedulerRunning = false;
+let expiryTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Wakes up exactly when the active session's 7-day window ends, so the
+ * Discord panel switches to Expired without waiting for the 5-minute sweep.
+ */
+function scheduleExpiryCheck(client: Client, session: RobrunSession | null): void {
+  if (expiryTimer) { clearTimeout(expiryTimer); expiryTimer = null; }
+  if (!session || session.status !== 'active') return;
+  const delay = Math.min(
+    Math.max(session.expires_at - Date.now() + 1_500, 1_500),
+    24 * 60 * 60_000,
+  );
+  expiryTimer = setTimeout(() => {
+    expiryTimer = null;
+    void runRobrunMaintenance(client, true);
+  }, delay);
+  expiryTimer.unref?.();
+}
 
 export async function runRobrunMaintenance(client: Client, forceRefresh = false): Promise<void> {
   if (schedulerRunning) return;
@@ -706,7 +787,8 @@ export async function runRobrunMaintenance(client: Client, forceRefresh = false)
   try {
     const expiredCount = await expireDueRobrunSessions();
     const latest = await getLatestRobrunSession();
-    if (!latest) { lastPanelSignature = null; return; }
+    if (!latest) { lastPanelSignature = null; scheduleExpiryCheck(client, null); return; }
+    scheduleExpiryCheck(client, latest);
 
     const settings = await getRobrunSettings();
     const joinedCount = latest.participant_count ?? (await countRobrunParticipants(latest.id));
@@ -751,6 +833,8 @@ export function startRobrunScheduler(client: Client): void {
 export function stopRobrunScheduler(): void {
   if (scheduler) clearInterval(scheduler);
   scheduler = null;
+  if (expiryTimer) clearTimeout(expiryTimer);
+  expiryTimer = null;
 }
 
 export { ROBRUN_DURATION_MS };

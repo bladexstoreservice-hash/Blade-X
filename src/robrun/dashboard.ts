@@ -22,6 +22,7 @@ import {
   addParticipantFromDashboard,
   endRobrunServer,
   getFullRobrunState,
+  getRobrunLiveState,
   getRobrunState,
   joinRobrunSession,
   moveRobrunPanel,
@@ -150,6 +151,16 @@ export function registerRobrunRoutes(app: Express, requireAuth: RequestHandler):
       });
     } catch (e: any) {
       console.error('[Robrun] ❌ state:', e);
+      res.status(500).json({ ok: false, error: e?.message ?? 'failed' });
+    }
+  });
+
+  app.get('/api/robrun/live', ...guards, async (_req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...(await getRobrunLiveState()) });
+    } catch (e: any) {
+      console.error('[Robrun] ❌ live:', e);
       res.status(500).json({ ok: false, error: e?.message ?? 'failed' });
     }
   });

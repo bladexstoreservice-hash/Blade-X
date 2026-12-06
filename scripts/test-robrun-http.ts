@@ -250,6 +250,48 @@ async function main(): Promise<void> {
       const move = await send('POST', '/api/robrun/panel/channel', { channelId: '123456789012345678' });
       assert.equal(move.status, 400);
     });
+
+    await test('GET /api/robrun/live drives auto-refresh: joins, counts and time-based expiry', async () => {
+      const anon = await get('/api/robrun/live', {});
+      assert.equal(anon.status, 401);
+
+      const liveSession = await robrunDb.createRobrunSession({
+        guildId: process.env.GUILD_ID!,
+        serverCode: 'LIVE-1',
+        startedAt: Date.now() - 60 * 60_000,
+      });
+      const first = await get('/api/robrun/live');
+      assert.equal(first.status, 200);
+      assert.equal(first.json.ok, true);
+      assert.equal(first.json.session.id, liveSession.id);
+      assert.equal(first.json.status, 'active');
+      assert.equal(first.json.joinedCount, 0);
+      assert.match(first.json.age, /^\d+ Days, \d+ Hours$/);
+      assert.match(first.json.remaining, /^\d+ Days, \d+ Hours$/);
+      assert.equal(first.headers.get('cache-control'), 'no-store');
+
+      await robrunDb.addRobrunParticipant({
+        sessionId: liveSession.id,
+        userId: '333333333333333333',
+        username: 'livejoin',
+        maxParticipants: 9,
+      });
+      const joined = await get('/api/robrun/live');
+      assert.equal(joined.json.joinedCount, 1);
+      assert.equal(joined.json.status, 'active');
+
+      // Expiry is derived from expires_at, so the live endpoint flips to
+      // Expired the moment the 7-day window ends — no scheduler needed.
+      const stale = await robrunDb.createRobrunSession({
+        guildId: process.env.GUILD_ID!,
+        serverCode: 'LIVE-2',
+        startedAt: Date.now() - 8 * 86_400_000,
+      });
+      const expired = await get('/api/robrun/live');
+      assert.equal(expired.json.session.id, stale.id);
+      assert.equal(expired.json.status, 'expired');
+      assert.equal(expired.json.remaining, '0 Days, 0 Hours');
+    });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }

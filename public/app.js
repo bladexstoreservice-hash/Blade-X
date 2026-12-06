@@ -2546,6 +2546,8 @@ async function saveSettings(btn) {
 // ============================================================
 let robrunCache = null;
 let robrunTickTimer = null;
+let robrunLiveTimer = null;
+let robrunLiveState = null;
 let robrunMemberSearchTimer = null;
 let robrunMemberResults = [];
 let robrunSelectedMember = null;
@@ -2604,6 +2606,7 @@ const ROBRUN_EMOJI_META = [
 
 function robrunClearTimers() {
   if (robrunTickTimer) { clearInterval(robrunTickTimer); robrunTickTimer = null; }
+  if (robrunLiveTimer) { clearInterval(robrunLiveTimer); robrunLiveTimer = null; }
   if (robrunMemberSearchTimer) { clearTimeout(robrunMemberSearchTimer); robrunMemberSearchTimer = null; }
   if (robrunPreviewTimer) { clearTimeout(robrunPreviewTimer); robrunPreviewTimer = null; }
 }
@@ -2698,7 +2701,12 @@ function robrunStartTicker() {
     const session = robrunCache?.state?.currentSession;
     const ageEl = document.getElementById('rb-age');
     const remEl = document.getElementById('rb-remaining');
-    if (!ageEl && !remEl) { robrunClearTimers(); return; }
+    // Only stop the ticker here — the live poll must keep running so a
+    // server started elsewhere still appears without a manual refresh.
+    if (!ageEl && !remEl) {
+      if (robrunTickTimer) { clearInterval(robrunTickTimer); robrunTickTimer = null; }
+      return;
+    }
     if (!session) return;
     const times = robrunSessionTimes(session);
     if (ageEl) ageEl.textContent = times.age;
@@ -2709,6 +2717,67 @@ function robrunStartTicker() {
       pill.textContent = 'Expired · منتهي';
     }
   }, 1000);
+}
+
+function robrunStartLivePoll(handler) {
+  if (robrunLiveTimer) clearInterval(robrunLiveTimer);
+  robrunLiveTimer = setInterval(() => {
+    handler().catch((e) => console.warn('[Robrun] live poll failed:', e.message));
+  }, 3000);
+}
+
+function robrunSetText(id, text) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = text;
+}
+
+/**
+ * Polls the lightweight live endpoint and patches the manager page in place.
+ * A full re-render only happens when the session itself or its effective
+ * status changes (start/end/restart/expiry), so typing is never disturbed
+ * by ordinary count/time updates.
+ */
+async function robrunPollManager() {
+  if (!document.getElementById('rb-manager-page')) { robrunClearTimers(); return; }
+  const live = await api('/api/robrun/live');
+  const prev = robrunLiveState;
+  const sessionId = live.session ? live.session.id : null;
+  const structChanged = !prev
+    || prev.sessionId !== sessionId
+    || prev.status !== live.status
+    || prev.hasSession !== !!live.session
+    || prev.channelId !== live.channelId
+    || prev.panelUrl !== live.panelUrl;
+
+  if (structChanged) {
+    await pageRobrun();
+    return;
+  }
+
+  robrunLiveState = {
+    sessionId,
+    status: live.status,
+    hasSession: !!live.session,
+    joinedCount: live.joinedCount,
+    channelId: live.channelId,
+    panelUrl: live.panelUrl,
+  };
+
+  if (robrunCache?.state) {
+    robrunCache.state.joinedCount = live.joinedCount;
+    robrunCache.state.status = live.status;
+    if (robrunCache.state.currentSession && live.session) {
+      Object.assign(robrunCache.state.currentSession, live.session);
+    }
+  }
+
+  robrunSetText('rb-joined-count', String(live.joinedCount));
+  robrunSetText('rb-age', live.age);
+  robrunSetText('rb-remaining', live.remaining);
+  robrunSetText('rb-status-label', live.statusText);
+  robrunSetText('rb-code-value', live.serverCode || '—');
+  const participantsBtn = document.getElementById('rb-participants-btn');
+  if (participantsBtn) participantsBtn.textContent = `👥 Participants (${live.joinedCount})`;
 }
 
 async function pageRobrun() {
@@ -2728,9 +2797,9 @@ async function pageRobrun() {
 
   const sessionCards = session ? `
     <div class="grid">
-      <div class="card"><div class="label">📡 الحالة</div><div class="value" style="font-size:18px"><span id="rb-status-pill">${robrunStatusBadge(status)}</span></div><div class="sub">${escapeHtml(robrunStatusLabel(settings, status))}</div></div>
-      <div class="card"><div class="label">🔑 كود السيرفر</div><div class="value" style="font-size:16px;font-family:monospace">${escapeHtml(session.server_code || settings.server_code || '—')}</div><div class="sub">Session #${session.id}</div></div>
-      <div class="card"><div class="label">👥 المشاركون</div><div class="value">${state.joinedCount}</div><div class="sub">${settings.max_participants > 0 ? `الحد الأقصى: ${settings.max_participants}` : 'بلا حد أقصى'}</div></div>
+      <div class="card"><div class="label">📡 الحالة</div><div class="value" style="font-size:18px"><span id="rb-status-pill">${robrunStatusBadge(status)}</span></div><div class="sub" id="rb-status-label">${escapeHtml(robrunStatusLabel(settings, status))}</div></div>
+      <div class="card"><div class="label">🔑 كود السيرفر</div><div class="value" id="rb-code-value" style="font-size:16px;font-family:monospace">${escapeHtml(session.server_code || settings.server_code || '—')}</div><div class="sub">Session #${session.id}</div></div>
+      <div class="card"><div class="label">👥 المشاركون</div><div class="value" id="rb-joined-count">${state.joinedCount}</div><div class="sub">${settings.max_participants > 0 ? `الحد الأقصى: ${settings.max_participants}` : 'بلا حد أقصى'}</div></div>
       <div class="card"><div class="label">⏳ عمر السيرفر</div><div class="value" id="rb-age" style="font-size:18px">${escapeHtml(times.age)}</div></div>
       <div class="card"><div class="label">⌛ المتبقي</div><div class="value" id="rb-remaining" style="font-size:18px">${escapeHtml(times.remaining)}</div></div>
       <div class="card"><div class="label">📁 القناة</div><div class="value" style="font-size:16px">${settings.channel_id ? escapeHtml(channelName(settings.channel_id)) : '—'}</div><div class="sub">${escapeHtml(settings.channel_id || '')}</div></div>
@@ -2747,7 +2816,7 @@ async function pageRobrun() {
     </div>`;
 
   contentArea.innerHTML = `
-    <div class="panel">
+    <div class="panel" id="rb-manager-page">
       <div class="panel-header">
         <div class="panel-title">🎯 Robrun Manager</div>
         <div class="btn-row" style="margin:0">
@@ -2770,7 +2839,7 @@ async function pageRobrun() {
         <button class="btn-secondary" ${session ? '' : 'disabled'} onclick="robrunRefreshPanel()">📡 Refresh Discord Panel</button>
         ${state.panelUrl ? `<a class="btn-secondary" href="${escapeHtml(state.panelUrl)}" target="_blank" rel="noopener">↗️ فتح اللوحة في Discord</a>` : ''}
         <button class="btn-secondary" onclick="navigate('robrun-customize')">🎨 Customization</button>
-        <button class="btn-secondary" onclick="navigate('robrun-participants')">👥 Participants (${state.joinedCount})</button>
+        <button class="btn-secondary" id="rb-participants-btn" onclick="navigate('robrun-participants')">👥 Participants (${state.joinedCount})</button>
         <button class="btn-secondary" onclick="navigate('robrun-history')">🕘 Session History</button>
       </div>
     </div>
@@ -2812,6 +2881,15 @@ async function pageRobrun() {
     </div>`;
 
   robrunStartTicker();
+  robrunLiveState = {
+    sessionId: session ? session.id : null,
+    status,
+    hasSession: !!session,
+    joinedCount: state.joinedCount,
+    channelId: settings.channel_id,
+    panelUrl: state.panelUrl,
+  };
+  robrunStartLivePoll(robrunPollManager);
 }
 
 async function robrunStartServer() {
@@ -3191,7 +3269,7 @@ async function pageRobrunParticipants() {
   const active = state.status === 'active';
 
   contentArea.innerHTML = `
-    <div class="panel">
+    <div class="panel" id="rb-participants-page">
       <div class="panel-header">
         <div class="panel-title">👥 Participants Management</div>
         <div class="btn-row" style="margin:0">
@@ -3238,6 +3316,35 @@ async function pageRobrunParticipants() {
     </div>`;
 
   robrunSelectedMember = null;
+  robrunLiveState = {
+    sessionId: session ? session.id : null,
+    status: state.status,
+    hasSession: !!session,
+    joinedCount: participants.length,
+    channelId: state.settings.channel_id,
+    panelUrl: state.panelUrl,
+  };
+  robrunStartLivePoll(robrunPollParticipants);
+}
+
+/** Refreshes the list when someone joins/leaves via Discord, keeping the search box intact. */
+async function robrunPollParticipants() {
+  if (!document.getElementById('rb-participants-page')) { robrunClearTimers(); return; }
+  const live = await api('/api/robrun/live');
+  const prev = robrunLiveState;
+  const sessionId = live.session ? live.session.id : null;
+  const changed = !prev
+    || prev.status !== live.status
+    || prev.sessionId !== sessionId
+    || prev.joinedCount !== live.joinedCount;
+  if (!changed) return;
+
+  const query = document.getElementById('rb-member-search')?.value || '';
+  const selectedId = robrunSelectedMember?.id || null;
+  await pageRobrunParticipants();
+  const input = document.getElementById('rb-member-search');
+  if (input && query) input.value = query;
+  if (selectedId) robrunPickMember(selectedId);
 }
 
 async function robrunSearchMembers(query) {
