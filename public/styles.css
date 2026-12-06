@@ -847,3 +847,165 @@ button {
   border-radius: 50%;
   object-fit: cover;
 }
+/* ============================================================
+   Robrun Manager
+   ============================================================ */
+.rb-emoji {
+  width: 1.15em;
+  height: 1.15em;
+  vertical-align: -0.2em;
+  margin: 0 1px;
+}
+.rb-custom-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(320px, 420px);
+  gap: 16px;
+  align-items: start;
+}
+@media (max-width: 1100px) {
+  .rb-custom-layout { grid-template-columns: 1fr; }
+}
+.rb-preview-column { position: sticky; top: 16px; }
+.rb-preview-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.rb-preview-toolbar select {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev-2);
+  color: inherit;
+}
+.rb-preview {
+  background: #2b2d31;
+  border-radius: 10px;
+  padding: 4px;
+}
+.rb-container {
+  background: #313338;
+  border-left: 4px solid var(--accent);
+  border-radius: 8px;
+  padding: 16px;
+  color: #dbdee1;
+  font-family: 'gg sans', 'Segoe UI', sans-serif;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.rb-container.rb-accent-active { border-left-color: #57f287; }
+.rb-container.rb-accent-inactive { border-left-color: #ed4245; }
+.rb-container.rb-accent-unavailable { border-left-color: #636366; }
+.rb-heading {
+  font-size: 19px;
+  font-weight: 700;
+  color: #f2f3f5;
+  margin-bottom: 10px;
+}
+.rb-desc { white-space: normal; margin-bottom: 10px; line-height: 1.45; }
+.rb-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, .09);
+  margin: 12px 0;
+}
+.rb-details { display: flex; flex-direction: column; gap: 10px; }
+.rb-line { line-height: 1.45; }
+.rb-code, .rb-line pre.rb-code {
+  background: #1e1f22;
+  border-radius: 6px;
+  padding: 8px 10px;
+  margin: 4px 0;
+  font-family: Consolas, 'Courier New', monospace;
+  font-size: 13px;
+  white-space: pre-wrap;
+  display: block;
+}
+.rb-image {
+  max-width: 100%;
+  border-radius: 8px;
+  display: block;
+  margin: 4px 0;
+  max-height: 260px;
+  object-fit: cover;
+}
+.rb-button {
+  display: inline-block;
+  background: #5865f2;
+  color: #fff;
+  padding: 8px 16px;
+  border-radius: 4px;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: default;
+}
+.rb-button.disabled { background: #4e5058; color: #b5bac1; }
+.rb-footer { margin-top: 12px; font-size: 12px; color: #949ba4; }
+.rb-var-hint { font-size: 11px; color: var(--text-dim); margin-top: 4px; }
+.rb-var-hint code, .rb-preview-toolbar code {
+  font-size: 10px;
+  background: var(--bg-elev-2);
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+.rb-emoji-preview {
+  min-width: 32px;
+  text-align: center;
+  font-size: 20px;
+}
+.rb-image-preview-box {
+  background: var(--bg-elev-2);
+  border: 1px dashed var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  min-height: 80px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.rb-image-preview-box img { max-width: 100%; max-height: 200px; border-radius: 6px; }
+.rb-member-results { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+.rb-member-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-elev-2);
+  cursor: pointer;
+  transition: background .12s;
+}
+.rb-member-item:hover { background: var(--bg-hover, #4a4a4a); }
+.rb-member-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex: none;
+}
+.rb-member-name { font-weight: 600; font-size: 13px; }
+.rb-member-user { font-size: 11px; color: var(--text-dim); }
+.rb-selected-member { margin-top: 8px; }
+.rb-selected-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-elev-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  font-size: 13px;
+}
+.rb-selected-chip span { color: var(--text-dim); font-size: 12px; }
+.rb-avatar-fallback {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--bg-elev-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+}
