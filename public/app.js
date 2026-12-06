@@ -2542,6 +2542,844 @@ async function saveSettings(btn) {
 }
 
 // ============================================================
+// Robrun Manager
+// ============================================================
+let robrunCache = null;
+let robrunTickTimer = null;
+let robrunMemberSearchTimer = null;
+let robrunMemberResults = [];
+let robrunSelectedMember = null;
+let robrunPreviewTimer = null;
+
+const ROBRUN_STATUS_META = {
+  active: { cls: 'success', ar: 'نشط', en: 'Active' },
+  expired: { cls: 'danger', ar: 'منتهي', en: 'Expired' },
+  ended: { cls: 'warn', ar: 'مغلق يدويًا', en: 'Ended' },
+  unavailable: { cls: 'muted', ar: 'غير متاح', en: 'Unavailable' },
+};
+
+const ROBRUN_TEXT_META = [
+  ['code', 'نص كود السيرفر (يظهر عند Active فقط)', 'server_code, code_emoji'],
+  ['members', 'سطر عدد المشاركين', 'joined_count, members_emoji'],
+  ['age', 'سطر عمر السيرفر', 'server_age, time_emoji'],
+  ['remaining', 'سطر الوقت المتبقي', 'remaining_time, time_emoji'],
+  ['status', 'سطر الحالة', 'server_status, status_emoji'],
+  ['status_active', 'تسمية الحالة Active', ''],
+  ['status_expired', 'تسمية الحالة Expired', ''],
+  ['status_ended', 'تسمية الحالة Ended Manually', ''],
+  ['status_unavailable', 'تسمية حالة عدم التوفر', ''],
+  ['unavailable', 'رسالة عدم توفر سيرفر', 'guild_name, bot_name'],
+  ['expired', 'رسالة انتهاء المدة', 'server_code, guild_name'],
+  ['ended', 'رسالة الإنهاء اليدوي', 'server_code, guild_name'],
+  ['join_success', 'رسالة نجاح الانضمام', 'joined_count, server_code'],
+  ['join_already', 'رسالة مسجل مسبقًا', 'joined_count'],
+  ['join_expired', 'رسالة رفض: منتهي', ''],
+  ['join_unavailable', 'رسالة رفض: لا يوجد سيرفر', ''],
+  ['join_full', 'رسالة رفض: مكتمل', 'max_participants'],
+  ['join_error', 'رسالة رفض: خطأ', ''],
+  ['start_success', 'رسالة بدء السيرفر (Dashboard)', 'server_code'],
+  ['end_success', 'رسالة إنهاء السيرفر (Dashboard)', 'server_code'],
+  ['restart_success', 'رسالة إعادة التشغيل (Dashboard)', 'server_code'],
+  ['add_success', 'رسالة إضافة عضو (Dashboard)', 'joined_count'],
+  ['add_duplicate', 'رسالة عضو مكرر', ''],
+  ['add_full', 'رسالة اكتمال العدد', 'max_participants'],
+  ['remove_success', 'رسالة إزالة عضو', 'joined_count'],
+  ['remove_missing', 'رسالة عضو غير موجود', ''],
+  ['panel_footer', 'نص فوتر اللوحة', 'bot_name, guild_name'],
+  ['no_code', 'بديل عند عدم وجود كود', ''],
+  ['unknown_member', 'بديل عند عدم معرفة اسم العضو', ''],
+];
+
+const ROBRUN_EMOJI_META = [
+  ['title', 'إيموجي العنوان'],
+  ['status_active', 'إيموجي Active'],
+  ['status_expired', 'إيموجي Expired'],
+  ['status_ended', 'إيموجي Ended'],
+  ['status_unavailable', 'إيموجي Unavailable'],
+  ['members', 'إيموجي عدد المشاركين'],
+  ['time', 'إيموجي الوقت'],
+  ['code', 'إيموجي الكود'],
+  ['join', 'إيموجي زر الانضمام'],
+];
+
+function robrunClearTimers() {
+  if (robrunTickTimer) { clearInterval(robrunTickTimer); robrunTickTimer = null; }
+  if (robrunMemberSearchTimer) { clearTimeout(robrunMemberSearchTimer); robrunMemberSearchTimer = null; }
+  if (robrunPreviewTimer) { clearTimeout(robrunPreviewTimer); robrunPreviewTimer = null; }
+}
+
+function robrunFormatMs(ms) {
+  const safe = Math.max(0, Number(ms) || 0);
+  const days = Math.floor(safe / 86400000);
+  const hours = Math.floor((safe % 86400000) / 3600000);
+  return { text: `${days} Days, ${hours} Hours`, days, hours, ms: safe };
+}
+
+function robrunSessionTimes(session) {
+  if (!session) return { age: '0 Days, 0 Hours', remaining: '0 Days, 0 Hours', remainingMs: 0 };
+  const now = Date.now();
+  const start = Number(session.started_at) || 0;
+  const expires = Number(session.expires_at) || 0;
+  const ended = session.ended_at ? Number(session.ended_at) : (session.status === 'active' && now < expires ? now : expires);
+  return {
+    age: robrunFormatMs(ended - start).text,
+    remaining: robrunFormatMs(expires - now).text,
+    remainingMs: Math.max(0, expires - now),
+  };
+}
+
+function robrunEffectiveStatus(session) {
+  if (!session) return 'unavailable';
+  if (session.status === 'active') return Number(session.expires_at) <= Date.now() ? 'expired' : 'active';
+  if (session.status === 'expired') return 'expired';
+  if (session.status === 'ended') return 'ended';
+  return 'unavailable';
+}
+
+function robrunStatusBadge(status) {
+  const meta = ROBRUN_STATUS_META[status] || ROBRUN_STATUS_META.unavailable;
+  return `<span class="badge ${meta.cls}">${meta.en} · ${meta.ar}</span>`;
+}
+
+function robrunStatusLabel(settings, status) {
+  const value = settings?.texts?.[`status_${status}`];
+  if (value) return value;
+  return (ROBRUN_STATUS_META[status] || ROBRUN_STATUS_META.unavailable).en;
+}
+
+function robrunEmojiToken(raw) {
+  const value = String(raw || '').trim();
+  if (!value) return '';
+  const m = value.match(/^<a?:([A-Za-z0-9_~]+):(\d{17,20})>$/);
+  if (m) {
+    return `<img class="rb-emoji" src="https://cdn.discordapp.com/emojis/${m[2]}.${value.startsWith('<a:') ? 'gif' : 'png'}" alt="${escapeHtml(m[1])}">`;
+  }
+  if (/^\d{17,20}$/.test(value)) {
+    const found = (robrunCache?.guildEmojis || []).find((e) => e.id === value);
+    if (found) return `<img class="rb-emoji" src="${found.url}" alt="${escapeHtml(found.name)}">`;
+    return '';
+  }
+  return escapeHtml(value);
+}
+
+function robrunMd(text) {
+  const tokens = [];
+  let out = String(text == null ? '' : text).replace(/<a?:[A-Za-z0-9_~]+:\d{17,20}>/g, (match) => {
+    tokens.push(robrunEmojiToken(match));
+    return `\u0000${tokens.length - 1}\u0000`;
+  });
+  out = escapeHtml(out);
+  out = out.replace(/```([\s\S]*?)```/g, (_m, code) => `<pre class="rb-code">${code}</pre>`);
+  out = out.replace(/\*\*(.+?)\*\*/g, '<b>$1</b>');
+  out = out.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
+  out = out.replace(/\n/g, '<br>');
+  out = out.replace(/\u0000(\d+)\u0000/g, (_m, i) => tokens[Number(i)] || '');
+  return out;
+}
+
+function robrunRenderTemplate(template, vars) {
+  return String(template == null ? '' : template).replace(/\{(\w+)\}/g, (_m, key) => {
+    if (!Object.prototype.hasOwnProperty.call(vars, key)) return '';
+    const value = vars[key];
+    if (value === undefined || value === null) return '';
+    return String(value);
+  });
+}
+
+function robrunChannelOptions(selectedId) {
+  const channels = (discordChannels || []).filter((c) => c.type === 0 || c.type === 5);
+  if (channels.length === 0) return '<option value="">— لا توجد قنوات نصية —</option>';
+  return channels.map((c) => `<option value="${c.id}" ${c.id === selectedId ? 'selected' : ''}>#${escapeHtml(c.name)}</option>`).join('');
+}
+
+function robrunStartTicker() {
+  if (robrunTickTimer) clearInterval(robrunTickTimer);
+  robrunTickTimer = setInterval(() => {
+    const session = robrunCache?.state?.currentSession;
+    const ageEl = document.getElementById('rb-age');
+    const remEl = document.getElementById('rb-remaining');
+    if (!ageEl && !remEl) { robrunClearTimers(); return; }
+    if (!session) return;
+    const times = robrunSessionTimes(session);
+    if (ageEl) ageEl.textContent = times.age;
+    if (remEl) remEl.textContent = times.remaining;
+    const pill = document.getElementById('rb-status-pill');
+    if (pill && robrunEffectiveStatus(session) === 'expired' && session.status === 'active') {
+      pill.className = 'badge danger';
+      pill.textContent = 'Expired · منتهي';
+    }
+  }, 1000);
+}
+
+async function pageRobrun() {
+  robrunClearTimers();
+  contentArea.innerHTML = '<div class="loader">جارٍ تحميل Robrun Manager...</div>';
+  const data = await api('/api/robrun/state');
+  robrunCache = data;
+  const state = data.state;
+  const settings = state.settings;
+  const session = state.currentSession;
+  const status = state.status;
+  const times = session ? robrunSessionTimes(session) : { age: '0 Days, 0 Hours', remaining: '0 Days, 0 Hours' };
+  const channelKnown = !!(settings.channel_id && data.channelValidation?.ok);
+  const channelWarning = settings.channel_id && !data.channelValidation?.ok
+    ? `<div class="panel-desc" style="color:var(--warning)">⚠️ ${escapeHtml(data.channelValidation?.error || 'قناة اللوحة غير صالحة')}</div>`
+    : '';
+
+  const sessionCards = session ? `
+    <div class="grid">
+      <div class="card"><div class="label">📡 الحالة</div><div class="value" style="font-size:18px"><span id="rb-status-pill">${robrunStatusBadge(status)}</span></div><div class="sub">${escapeHtml(robrunStatusLabel(settings, status))}</div></div>
+      <div class="card"><div class="label">🔑 كود السيرفر</div><div class="value" style="font-size:16px;font-family:monospace">${escapeHtml(session.server_code || settings.server_code || '—')}</div><div class="sub">Session #${session.id}</div></div>
+      <div class="card"><div class="label">👥 المشاركون</div><div class="value">${state.joinedCount}</div><div class="sub">${settings.max_participants > 0 ? `الحد الأقصى: ${settings.max_participants}` : 'بلا حد أقصى'}</div></div>
+      <div class="card"><div class="label">⏳ عمر السيرفر</div><div class="value" id="rb-age" style="font-size:18px">${escapeHtml(times.age)}</div></div>
+      <div class="card"><div class="label">⌛ المتبقي</div><div class="value" id="rb-remaining" style="font-size:18px">${escapeHtml(times.remaining)}</div></div>
+      <div class="card"><div class="label">📁 القناة</div><div class="value" style="font-size:16px">${settings.channel_id ? escapeHtml(channelName(settings.channel_id)) : '—'}</div><div class="sub">${escapeHtml(settings.channel_id || '')}</div></div>
+      <div class="card"><div class="label">🚀 بدأ في</div><div class="value" style="font-size:14px">${formatDate(session.started_at)}</div></div>
+      <div class="card"><div class="label">🏁 ينتهي في</div><div class="value" style="font-size:14px">${formatDate(session.expires_at)}</div></div>
+    </div>` : `
+    <div class="panel">
+      <div class="panel-header"><div class="panel-title">🎯 لا يوجد سيرفر متاح حاليًا</div></div>
+      <div class="panel-desc">No Server Available — ابدأ سيرفر Robrun جديدًا من الزر أدناه. سيبدأ العداد من الصفر ويستمر 7 أيام كاملة.</div>
+      <div class="btn-row">
+        <button class="btn-primary" ${channelKnown ? '' : 'disabled'} onclick="robrunStartServer()">▶️ Start Server</button>
+        <button class="btn-secondary" onclick="navigate('robrun-customize')">🎨 تخصيص اللوحة أولًا</button>
+      </div>
+    </div>`;
+
+  contentArea.innerHTML = `
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">🎯 Robrun Manager</div>
+        <div class="btn-row" style="margin:0">
+          <button class="btn-secondary" onclick="navigate('robrun')">🔄 تحديث</button>
+        </div>
+      </div>
+      <div class="panel-desc">
+        تحكم كامل في سيرفر Robrun: بدء/إنهاء/إعادة تشغيل، مدة 7 أيام محسوبة من وقت البدء، لوحة Discord دائمة واحدة، وتسجيل مشاركين حقيقي في Turso.
+      </div>
+      ${channelWarning}
+      ${!settings.channel_id ? '<div class="panel-desc" style="color:var(--warning)">⚠️ اختر قناة اللوحة أولًا قبل بدء السيرفر.</div>' : ''}
+      <div class="btn-row">
+        ${status === 'active' ? `
+          <button class="btn-danger" onclick="robrunEndServer()">⏹️ End Server</button>
+          <button class="btn-secondary" onclick="robrunRestartServer()">🔄 Restart Server</button>
+        ` : `
+          <button class="btn-primary" ${channelKnown ? '' : 'disabled'} onclick="robrunStartServer()">▶️ Start Server</button>
+          <button class="btn-secondary" ${channelKnown ? '' : 'disabled'} onclick="robrunRestartServer()">🔄 Start New Cycle</button>
+        `}
+        <button class="btn-secondary" ${session ? '' : 'disabled'} onclick="robrunRefreshPanel()">📡 Refresh Discord Panel</button>
+        ${state.panelUrl ? `<a class="btn-secondary" href="${escapeHtml(state.panelUrl)}" target="_blank" rel="noopener">↗️ فتح اللوحة في Discord</a>` : ''}
+        <button class="btn-secondary" onclick="navigate('robrun-customize')">🎨 Customization</button>
+        <button class="btn-secondary" onclick="navigate('robrun-participants')">👥 Participants (${state.joinedCount})</button>
+        <button class="btn-secondary" onclick="navigate('robrun-history')">🕘 Session History</button>
+      </div>
+    </div>
+
+    ${sessionCards}
+
+    <div class="panel">
+      <div class="panel-header"><div class="panel-title">⚙️ إدارة سريعة</div></div>
+      <div class="form-grid">
+        <div class="form-row">
+          <label>قناة لوحة Robrun</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <select id="rb-channel-select" style="flex:1;min-width:220px">${robrunChannelOptions(settings.channel_id)}</select>
+            <button class="btn-primary" onclick="robrunChangeChannel()">💾 حفظ القناة</button>
+          </div>
+          <span class="hint">عند تغيير القناة تُنشر لوحة جديدة هناك وتُحذف لوحة Robrun القديمة فقط — بدون حذف أي رسائل أخرى.</span>
+        </div>
+        <div class="form-row">
+          <label>كود السيرفر</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="rb-code-input" value="${escapeHtml(settings.server_code || '')}" maxlength="100" placeholder="مثال: Test" style="flex:1;min-width:220px">
+            <button class="btn-primary" onclick="robrunSaveCode()">💾 حفظ الكود</button>
+          </div>
+          <span class="hint">يتحدّث كود Session النشطة ولوحة Discord فورًا. اتركه فارغًا لإخفاء الكود.</span>
+        </div>
+        <div class="form-row">
+          <label>حالة اللوحة</label>
+          <div class="hint">${robrunStatusBadge(status)} ${session ? `— Session #${session.id}` : '— لا توجد جلسة'}</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header"><div class="panel-title">🧪 أداة اختبار إدارية</div></div>
+      <div class="panel-desc">محاكاة انقضاء 7 أيام فورًا للجلسة النشطة (لتغيير حالتها إلى Expired واختبار تعطيل Join). هذه العملية حقيقية وتُحفظ في Turso.</div>
+      <div class="btn-row">
+        <button class="btn-secondary" ${status === 'active' ? '' : 'disabled'} onclick="robrunTestExpire()">⏱️ Simulate 7-Day Expiry</button>
+      </div>
+    </div>`;
+
+  robrunStartTicker();
+}
+
+async function robrunStartServer() {
+  try {
+    await api('/api/robrun/server/start', { method: 'POST', body: JSON.stringify({}) });
+    toast('تم بدء سيرفر Robrun', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunEndServer() {
+  if (!(await confirmModal('إنهاء Robrun', 'سيتم إغلاق الجلسة الحالية ومنع تسجيل أعضاء جدد، مع الاحتفاظ بكل المشاركين والسجل. هل تريد المتابعة؟'))) return;
+  try {
+    await api('/api/robrun/server/end', { method: 'POST', body: JSON.stringify({}) });
+    toast('تم إنهاء السيرفر', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunRestartServer() {
+  if (!(await confirmModal('إعادة تشغيل Robrun', 'سيتم إنهاء الجلسة الحالية (مع حفظ سجلها) وبدء دورة جديدة من الصفر لمدة 7 أيام. هل تريد المتابعة؟'))) return;
+  try {
+    await api('/api/robrun/server/restart', { method: 'POST', body: JSON.stringify({}) });
+    toast('تم بدء دورة جديدة', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunRefreshPanel() {
+  try {
+    await api('/api/robrun/panel/refresh', { method: 'POST', body: JSON.stringify({}) });
+    toast('تم تحديث لوحة Discord', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunSaveCode() {
+  const input = document.getElementById('rb-code-input');
+  try {
+    const res = await api('/api/robrun/code', { method: 'POST', body: JSON.stringify({ code: input?.value || '' }) });
+    toast(res.panelUpdated ? 'تم حفظ الكود وتحديث اللوحة' : 'تم حفظ الكود', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunChangeChannel() {
+  const select = document.getElementById('rb-channel-select');
+  const channelId = select?.value || '';
+  if (!channelId) { toast('اختر قناة أولًا', 'error'); return; }
+  try {
+    await api('/api/robrun/panel/channel', { method: 'POST', body: JSON.stringify({ channelId }) });
+    toast('تم حفظ القناة ونقل اللوحة', 'success');
+    await loadDiscordData();
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunTestExpire() {
+  if (!(await confirmModal('محاكاة الانتهاء', 'سيتم تعيين expires_at إلى الماضي فورًا وتتحول الجلسة إلى Expired. هل تريد المتابعة؟'))) return;
+  try {
+    await api('/api/robrun/test/expire', { method: 'POST', body: JSON.stringify({ confirm: true }) });
+    toast('تم محاكاة انتهاء المدة', 'success');
+    navigate('robrun');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// ------------------------------------------------------------
+// Robrun Customization
+// ------------------------------------------------------------
+async function pageRobrunCustomize() {
+  robrunClearTimers();
+  contentArea.innerHTML = '<div class="loader">جارٍ تحميل التخصيصات...</div>';
+  const data = await api('/api/robrun/state');
+  robrunCache = data;
+  const state = data.state;
+  const settings = state.settings;
+  const imageSrc = settings.image_url || (settings.has_image ? `/api/robrun/image?t=${Date.now()}` : '');
+  const variables = (data.variables || []).map((v) => `<code>{${v.key}}</code>`).join(' ');
+
+  const textRows = ROBRUN_TEXT_META.filter(([key]) => key in settings.texts).map(([key, label, vars]) => `
+    <tr>
+      <td style="font-size:12px">${escapeHtml(label)}<br><code style="font-size:10px;color:#8e8e8e">${key}</code></td>
+      <td style="min-width:340px">
+        <textarea data-rb-text="${key}" rows="2" style="width:100%;font-family:monospace" oninput="robrunPreviewFromForm()">${escapeHtml(settings.texts[key] || '')}</textarea>
+        <div class="rb-var-hint">${vars ? vars.split(',').map((v) => `<code>{${v.trim()}}</code>`).join(' ') : '—'}</div>
+      </td>
+    </tr>`).join('');
+
+  const emojiRows = ROBRUN_EMOJI_META.filter(([key]) => key in settings.emojis).map(([key, label]) => `
+    <div class="form-row">
+      <label>${escapeHtml(label)} <code style="font-size:10px">{${key}}</code></label>
+      <div style="display:flex;gap:8px;align-items:center">
+        <input data-rb-emoji="${key}" value="${escapeHtml(settings.emojis[key] || '')}" maxlength="100" oninput="robrunPreviewFromForm()" style="flex:1">
+        <span class="rb-emoji-preview" data-rb-emoji-preview="${key}"></span>
+      </div>
+    </div>`).join('');
+
+  contentArea.innerHTML = `
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">🎨 Robrun Customization</div>
+        <div class="btn-row" style="margin:0"><button class="btn-primary" onclick="robrunSaveSettings(this)">💾 Save All</button></div>
+      </div>
+      <div class="panel-desc">كل النصوص والإيموجيات قابلة للتعديل. المتغيرات المتاحة: ${variables}</div>
+    </div>
+
+    <div class="rb-custom-layout">
+      <div>
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">🪧 الهيدر والوصف</div></div>
+          <div class="form-grid">
+            <div class="form-row"><label>عنوان Robrun</label><input id="rb-title" value="${escapeHtml(settings.title)}" maxlength="200" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>إيموجي العنوان (Unicode / ID / &lt;:name:id&gt;)</label><input id="rb-title-emoji" value="${escapeHtml(settings.title_emoji)}" maxlength="100" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>الوصف</label><textarea id="rb-description" rows="3" oninput="robrunPreviewFromForm()">${escapeHtml(settings.description)}</textarea></div>
+            <div class="form-row"><label>فوتر اللوحة</label><input id="rb-footer" value="${escapeHtml(settings.footer_text)}" maxlength="1000" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>كود السيرفر</label><input id="rb-code" value="${escapeHtml(settings.server_code)}" maxlength="100" oninput="robrunPreviewFromForm()"><span class="hint">يُعرض داخل code block عند الحالة Active. لا تضع Tokens هنا.</span></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">🖼️ الصورة</div></div>
+          <div class="form-grid">
+            <div class="form-row"><label>رابط صورة مباشر (PNG/JPG/WEBP)</label><input id="rb-image-url" value="${escapeHtml(settings.image_url || '')}" placeholder="https://..." oninput="robrunUpdateImagePreview(); robrunPreviewFromForm()"></div>
+            <div class="form-row">
+              <label>أو ارفع صورة من الجهاز (≤ 4MB)</label>
+              <input id="rb-image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" onchange="robrunUploadImage(this)">
+              <span class="hint">تُحفظ الصورة داخل Turso وتُرفق فعليًا في رسالة Discord، لذلك تبقى بعد إعادة نشر البوت.</span>
+            </div>
+            <div class="form-row">
+              <label>معاينة الصورة</label>
+              <div class="rb-image-preview-box"><img id="rb-image-preview" src="${escapeHtml(imageSrc)}" alt="Robrun image" style="${imageSrc ? '' : 'display:none'}"></div>
+              <div class="btn-row">
+                <button class="btn-danger-ghost" onclick="robrunRemoveImage()">🗑️ إزالة الصورة</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">🔘 زر الانضمام</div></div>
+          <div class="form-grid">
+            <div class="form-row"><label>نص الزر</label><input id="rb-button-label" value="${escapeHtml(settings.button_label)}" maxlength="80" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>إيموجي الزر</label><input id="rb-button-emoji" value="${escapeHtml(settings.button_emoji)}" maxlength="100" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>نمط الزر</label><select id="rb-button-style" onchange="robrunPreviewFromForm()">
+              ${(data.buttonStyles || ['Primary']).map((s) => `<option value="${s}" ${settings.button_style === s ? 'selected' : ''}>${s}</option>`).join('')}
+            </select></div>
+            <div class="form-row"><label>نص الزر عند عدم التوفر/الانتهاء</label><input id="rb-button-inactive-label" value="${escapeHtml(settings.button_inactive_label)}" maxlength="80" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>إيموجي الزر غير النشط</label><input id="rb-button-inactive-emoji" value="${escapeHtml(settings.button_inactive_emoji)}" maxlength="100" oninput="robrunPreviewFromForm()"></div>
+            <div class="form-row"><label>الحد الأقصى للمشاركين (0 = بلا حد)</label><input id="rb-max-participants" type="number" min="0" max="100000" value="${settings.max_participants}" oninput="robrunPreviewFromForm()"></div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">🔣 الإيموجيات</div></div>
+          <div class="form-grid">${emojiRows}</div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">📝 النصوص</div></div>
+          <div style="overflow:auto"><table class="table"><thead><tr><th>الحقل</th><th>القيمة (تدعم المتغيرات)</th></tr></thead><tbody>${textRows}</tbody></table></div>
+        </div>
+
+        <div class="panel">
+          <div class="btn-row" style="margin:0"><button class="btn-primary" onclick="robrunSaveSettings(this)">💾 Save All Settings</button></div>
+        </div>
+      </div>
+
+      <div class="rb-preview-column">
+        <div class="panel">
+          <div class="panel-header"><div class="panel-title">👁️ Live Preview</div></div>
+          <div class="rb-preview-toolbar">
+            <label>حالة المعاينة:</label>
+            <select id="rb-preview-mode" onchange="robrunPreviewFromForm()">
+              <option value="active">Active</option>
+              <option value="expired">Expired</option>
+              <option value="ended">Ended Manually</option>
+              <option value="unavailable">Unavailable</option>
+            </select>
+          </div>
+          <div id="rb-preview-body" class="rb-preview"></div>
+          <div class="hint">المعاينة تستخدم بيانات تجريبية ولا ترسل أي رسالة إلى Discord.</div>
+        </div>
+      </div>
+    </div>`;
+
+  ROBRUN_EMOJI_META.forEach(([key]) => robrunUpdateEmojiPreview(key));
+  robrunPreviewFromForm();
+}
+
+function robrunUpdateImagePreview() {
+  const input = document.getElementById('rb-image-url');
+  const img = document.getElementById('rb-image-preview');
+  if (!img) return;
+  const hasUpload = !!robrunCache?.state?.settings?.has_image;
+  const src = (input?.value || '').trim() || (hasUpload ? `/api/robrun/image?t=${Date.now()}` : '');
+  if (src) { img.src = src; img.style.display = ''; }
+  else { img.removeAttribute('src'); img.style.display = 'none'; }
+}
+
+function robrunUpdateEmojiPreview(key) {
+  const input = document.querySelector(`[data-rb-emoji="${key}"]`);
+  const target = document.querySelector(`[data-rb-emoji-preview="${key}"]`);
+  if (!target) return;
+  target.innerHTML = robrunEmojiToken(input?.value || '');
+}
+
+function robrunFormValue(id, fallback) {
+  const el = document.getElementById(id);
+  return el ? el.value : (fallback ?? '');
+}
+
+function robrunPreviewFromForm() {
+  const box = document.getElementById('rb-preview-body');
+  if (!box) return;
+  const status = robrunFormValue('rb-preview-mode', 'active') || 'active';
+  const texts = {};
+  document.querySelectorAll('[data-rb-text]').forEach((el) => { texts[el.getAttribute('data-rb-text')] = el.value; });
+  const emojis = {};
+  document.querySelectorAll('[data-rb-emoji]').forEach((el) => { emojis[el.getAttribute('data-rb-emoji')] = el.value; });
+
+  const title = robrunFormValue('rb-title', 'Robrun') || 'Robrun';
+  const code = (robrunFormValue('rb-code', '') || '').trim();
+  const description = robrunFormValue('rb-description', '');
+  const footer = robrunFormValue('rb-footer', '');
+  const buttonLabel = robrunFormValue('rb-button-label', 'Join Server') || 'Join Server';
+  const buttonEmoji = robrunFormValue('rb-button-emoji', '');
+  const inactiveLabel = robrunFormValue('rb-button-inactive-label', 'Join Server') || 'Join Server';
+  const inactiveEmoji = robrunFormValue('rb-button-inactive-emoji', '');
+  const imageUrl = (robrunFormValue('rb-image-url', '') || '').trim();
+  const hasUpload = !!robrunCache?.state?.settings?.has_image;
+
+  const statusEmoji = emojis[`status_${status}`] || '';
+  const vars = {
+    server_code: code || 'Test',
+    joined_count: 12,
+    server_age: '3 Days, 12 Hours',
+    remaining_time: status === 'active' ? '3 Days, 12 Hours' : '0 Days, 0 Hours',
+    started_at: '2026-12-06 12:00 UTC',
+    expires_at: '2026-12-13 12:00 UTC',
+    server_status: texts[`status_${status}`] || (ROBRUN_STATUS_META[status] || ROBRUN_STATUS_META.unavailable).en,
+    status_emoji: statusEmoji,
+    members_emoji: emojis.members || '',
+    time_emoji: emojis.time || '',
+    code_emoji: emojis.code || '',
+    title,
+    guild_name: 'Blade X',
+    bot_name: 'Blade X',
+    max_participants: robrunFormValue('rb-max-participants', '0') || '0',
+    session_id: 1,
+    age_days: 3,
+    age_hours: 12,
+    remaining_days: 3,
+    remaining_hours: 12,
+  };
+
+  const lines = [];
+  if (status === 'active' && code) {
+    const line = robrunRenderTemplate(texts.code || '', vars);
+    if (line) lines.push(line);
+  }
+  if (status !== 'unavailable') {
+    ['members', 'age', 'remaining', 'status'].forEach((key) => {
+      const line = robrunRenderTemplate(texts[key] || '', vars);
+      if (line) lines.push(line);
+    });
+  } else {
+    const statusLine = robrunRenderTemplate(texts.status || '', vars);
+    if (statusLine) lines.push(statusLine);
+    const unavailable = robrunRenderTemplate(texts.unavailable || '', vars);
+    if (unavailable) lines.push(unavailable);
+  }
+  if (status === 'expired') {
+    const expired = robrunRenderTemplate(texts.expired || '', vars);
+    if (expired) lines.push(expired);
+  } else if (status === 'ended') {
+    const ended = robrunRenderTemplate(texts.ended || '', vars);
+    if (ended) lines.push(ended);
+  }
+
+  const titleEmoji = robrunEmojiToken(robrunFormValue('rb-title-emoji', ''));
+  const imageSrc = imageUrl || (hasUpload ? `/api/robrun/image?t=${Date.now()}` : '');
+  const active = status === 'active';
+  const accent = active ? 'active' : (status === 'unavailable' ? 'unavailable' : 'inactive');
+  const btnEmoji = robrunEmojiToken(active ? buttonEmoji : inactiveEmoji);
+  const footerText = robrunRenderTemplate(footer || texts.panel_footer || '', vars);
+
+  box.innerHTML = `
+    <div class="rb-container rb-accent-${accent}">
+      <div class="rb-heading">${titleEmoji ? titleEmoji + ' ' : ''}${escapeHtml(title)}</div>
+      ${description ? `<div class="rb-desc">${robrunMd(robrunRenderTemplate(description, vars))}</div>` : ''}
+      ${imageSrc ? `<img class="rb-image" src="${escapeHtml(imageSrc)}" alt="Robrun">` : ''}
+      <div class="rb-divider"></div>
+      <div class="rb-details">${lines.map((l) => `<div class="rb-line">${robrunMd(l)}</div>`).join('')}</div>
+      <div class="rb-divider"></div>
+      <div class="rb-button ${active ? '' : 'disabled'}">${btnEmoji ? btnEmoji + ' ' : ''}${escapeHtml(active ? buttonLabel : inactiveLabel)}</div>
+      ${footerText ? `<div class="rb-footer">${robrunMd(footerText)}</div>` : ''}
+    </div>`;
+}
+
+async function robrunSaveSettings(btn) {
+  const orig = btn.textContent;
+  btn.disabled = true; btn.textContent = 'جارٍ الحفظ...';
+  try {
+    const texts = {};
+    document.querySelectorAll('[data-rb-text]').forEach((el) => { texts[el.getAttribute('data-rb-text')] = el.value; });
+    const emojis = {};
+    document.querySelectorAll('[data-rb-emoji]').forEach((el) => { emojis[el.getAttribute('data-rb-emoji')] = el.value; });
+
+    const body = {
+      title: robrunFormValue('rb-title'),
+      title_emoji: robrunFormValue('rb-title-emoji'),
+      description: robrunFormValue('rb-description'),
+      footer_text: robrunFormValue('rb-footer'),
+      server_code: robrunFormValue('rb-code'),
+      image_url: robrunFormValue('rb-image-url'),
+      button_label: robrunFormValue('rb-button-label'),
+      button_emoji: robrunFormValue('rb-button-emoji'),
+      button_style: robrunFormValue('rb-button-style'),
+      button_inactive_label: robrunFormValue('rb-button-inactive-label'),
+      button_inactive_emoji: robrunFormValue('rb-button-inactive-emoji'),
+      max_participants: Number(robrunFormValue('rb-max-participants', '0')) || 0,
+      texts,
+      emojis,
+    };
+    const res = await api('/api/robrun/settings', { method: 'PUT', body: JSON.stringify(body) });
+    toast(res.panelError ? `تم الحفظ، لكن تحديث اللوحة فشل: ${res.panelError}` : 'تم حفظ كل الإعدادات', res.panelError ? 'error' : 'success');
+    await loadDiscordData();
+    navigate('robrun-customize');
+  } catch (e) {
+    toast(e.message, 'error');
+  } finally {
+    btn.disabled = false; btn.textContent = orig;
+  }
+}
+
+async function robrunUploadImage(input) {
+  const file = input?.files && input.files[0];
+  if (!file) return;
+  if (file.size > 4 * 1024 * 1024) { toast('حجم الصورة أكبر من 4MB', 'error'); return; }
+  try {
+    const res = await fetch('/api/robrun/image', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({ error: res.statusText }));
+    if (!res.ok) throw new Error(data.error || 'Upload failed');
+    toast('تم رفع الصورة وحفظها', 'success');
+    navigate('robrun-customize');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunRemoveImage() {
+  if (!(await confirmModal('إزالة الصورة', 'هل تريد إزالة صورة Robrun الحالية؟'))) return;
+  try {
+    await api('/api/robrun/image', { method: 'DELETE' });
+    toast('تمت إزالة الصورة', 'success');
+    navigate('robrun-customize');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// ------------------------------------------------------------
+// Robrun Participants
+// ------------------------------------------------------------
+async function pageRobrunParticipants() {
+  robrunClearTimers();
+  contentArea.innerHTML = '<div class="loader">جارٍ تحميل المشاركين...</div>';
+  const [data, participantsData] = await Promise.all([
+    api('/api/robrun/state'),
+    api('/api/robrun/participants'),
+  ]);
+  robrunCache = data;
+  const state = data.state;
+  const session = participantsData.session || state.currentSession;
+  const participants = participantsData.participants || [];
+  const active = state.status === 'active';
+
+  contentArea.innerHTML = `
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">👥 Participants Management</div>
+        <div class="btn-row" style="margin:0">
+          <button class="btn-secondary" onclick="navigate('robrun-participants')">🔄 تحديث</button>
+          <button class="btn-secondary" onclick="navigate('robrun')">🎯 Robrun Manager</button>
+        </div>
+      </div>
+      <div class="panel-desc">
+        ${session ? `الجلسة #${session.id} · ${robrunStatusBadge(robrunEffectiveStatus(session))} · العدد الحقيقي: <b>${participants.length}</b>` : 'لا توجد جلسة حالية.'}
+      </div>
+      ${!active ? '<div class="panel-desc" style="color:var(--warning)">⚠️ الجلسة غير نشطة — لا يمكن إضافة أعضاء جدد، لكن يمكن عرض السجل.</div>' : ''}
+
+      <div class="form-grid">
+        <div class="form-row">
+          <label>Add Participant — ابحث عن عضو أو الصق User ID</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <input id="rb-member-search" placeholder="اسم العضو أو User ID" style="flex:1;min-width:240px" ${active ? '' : 'disabled'} oninput="robrunSearchMembers(this.value)">
+            <button class="btn-primary" ${active ? '' : 'disabled'} onclick="robrunAddParticipant()">➕ Add Participant</button>
+          </div>
+          <div id="rb-member-results" class="rb-member-results"></div>
+          <div id="rb-selected-member" class="rb-selected-member"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-header"><div class="panel-title">📋 قائمة المشاركين</div></div>
+      ${participants.length === 0
+        ? '<div class="empty">لا يوجد مشاركون في هذه الجلسة بعد.</div>'
+        : `<table class="table"><thead><tr><th>العضو</th><th>Username</th><th>User ID</th><th>تاريخ الانضمام</th><th>المصدر</th><th>الحالة</th><th></th></tr></thead><tbody>
+          ${participants.map((p) => `<tr>
+            <td style="display:flex;align-items:center;gap:8px">
+              ${p.avatar_url ? `<img src="${escapeHtml(p.avatar_url)}" alt="" style="width:28px;height:28px;border-radius:50%">` : '<span class="rb-avatar-fallback">👤</span>'}
+              <span>${escapeHtml(p.display_name || p.username || p.user_id)}</span>
+            </td>
+            <td>${p.username ? '@' + escapeHtml(p.username) : '—'}</td>
+            <td><code>${escapeHtml(p.user_id)}</code></td>
+            <td>${formatDate(p.joined_at)}</td>
+            <td><span class="badge ${p.registration_source === 'dashboard' ? 'info' : 'success'}">${p.registration_source === 'dashboard' ? 'Dashboard' : 'Join'}</span></td>
+            <td>${p.currently_in_guild === false ? '<span class="badge muted">غادر السيرفر</span>' : '<span class="badge success">مسجل</span>'}</td>
+            <td><button class="btn-danger-ghost" onclick="robrunRemoveParticipant('${escapeHtml(p.user_id)}')">إزالة</button></td>
+          </tr>`).join('')}
+        </tbody></table>`}
+    </div>`;
+
+  robrunSelectedMember = null;
+}
+
+async function robrunSearchMembers(query) {
+  const q = String(query || '').trim();
+  const resultsBox = document.getElementById('rb-member-results');
+  robrunSelectedMember = null;
+  const selectedBox = document.getElementById('rb-selected-member');
+  if (selectedBox) selectedBox.innerHTML = '';
+  if (!resultsBox) return;
+  if (robrunMemberSearchTimer) clearTimeout(robrunMemberSearchTimer);
+  if (q.length < 2) { resultsBox.innerHTML = ''; return; }
+  robrunMemberSearchTimer = setTimeout(async () => {
+    try {
+      const members = await api(`/api/discord/members?q=${encodeURIComponent(q)}`);
+      robrunMemberResults = Array.isArray(members) ? members : [];
+      if (robrunMemberResults.length === 0) {
+        resultsBox.innerHTML = '<div class="hint">لا توجد نتائج — يمكنك لصق User ID مباشرة.</div>';
+        return;
+      }
+      resultsBox.innerHTML = robrunMemberResults.map((m) => `
+        <div class="rb-member-item" onclick="robrunPickMember('${m.id}')">
+          <img src="${escapeHtml(m.avatar)}" alt="" class="rb-member-avatar">
+          <div><div class="rb-member-name">${escapeHtml(m.displayName)}</div><div class="rb-member-user">@${escapeHtml(m.username)}</div></div>
+        </div>`).join('');
+    } catch (e) {
+      resultsBox.innerHTML = `<div class="hint" style="color:var(--danger)">${escapeHtml(e.message)}</div>`;
+    }
+  }, 300);
+}
+
+function robrunPickMember(id) {
+  const member = robrunMemberResults.find((m) => m.id === id);
+  if (!member) return;
+  robrunSelectedMember = member;
+  const box = document.getElementById('rb-selected-member');
+  const search = document.getElementById('rb-member-search');
+  if (search) search.value = member.displayName;
+  if (box) {
+    box.innerHTML = `<div class="rb-selected-chip"><img src="${escapeHtml(member.avatar)}" alt="" class="rb-member-avatar"> <b>${escapeHtml(member.displayName)}</b> <span>@${escapeHtml(member.username)} · ${escapeHtml(member.id)}</span></div>`;
+  }
+}
+
+async function robrunAddParticipant() {
+  const input = document.getElementById('rb-member-search');
+  const raw = robrunSelectedMember?.id || (input?.value || '').trim();
+  if (!/^\d{17,20}$/.test(raw)) { toast('اختر عضوًا من النتائج أو الصق User ID صالحًا', 'error'); return; }
+  try {
+    await api('/api/robrun/participants', { method: 'POST', body: JSON.stringify({ userId: raw }) });
+    toast('تمت إضافة العضو وتحديث اللوحة', 'success');
+    navigate('robrun-participants');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+async function robrunRemoveParticipant(userId) {
+  if (!(await confirmModal('إزالة مشارك', 'سيتم إزالة العضو من قائمة المشاركين فقط، دون حذف حسابه أو رتبه أو أي صلاحيات Discord. هل تريد المتابعة؟'))) return;
+  try {
+    await api(`/api/robrun/participants/${encodeURIComponent(userId)}`, { method: 'DELETE' });
+    toast('تمت إزالة العضو وتحديث العدد', 'success');
+    navigate('robrun-participants');
+  } catch (e) { toast(e.message, 'error'); }
+}
+
+// ------------------------------------------------------------
+// Robrun History
+// ------------------------------------------------------------
+async function pageRobrunHistory() {
+  robrunClearTimers();
+  contentArea.innerHTML = '<div class="loader">جارٍ تحميل سجل الجلسات...</div>';
+  const data = await api('/api/robrun/history');
+  const sessions = data.sessions || [];
+
+  contentArea.innerHTML = `
+    <div class="panel">
+      <div class="panel-header">
+        <div class="panel-title">🕘 Session History</div>
+        <div class="btn-row" style="margin:0">
+          <button class="btn-secondary" onclick="navigate('robrun-history')">🔄 تحديث</button>
+          <button class="btn-secondary" onclick="navigate('robrun')">🎯 Robrun Manager</button>
+        </div>
+      </div>
+      <div class="panel-desc">سجل دائم لكل دورات Robrun. الجلسات السابقة لا تُحذف عند بدء جلسة جديدة، ولا يمكن تحويل جلسة منتهية إلى نشطة.</div>
+      ${sessions.length === 0 ? '<div class="empty">لا توجد جلسات سابقة بعد.</div>' : `
+      <table class="table">
+        <thead><tr><th>#</th><th>الكود</th><th>البداية</th><th>النهاية</th><th>المدة</th><th>الحالة</th><th>المشاركون</th><th></th></tr></thead>
+        <tbody>
+          ${sessions.map((s) => `<tr>
+            <td>${s.id}</td>
+            <td><code>${escapeHtml(s.server_code || '—')}</code></td>
+            <td>${formatDate(s.started_at)}</td>
+            <td>${s.ended_at ? formatDate(s.ended_at) : '—'}</td>
+            <td>${escapeHtml(s.duration || '—')}</td>
+            <td>${robrunStatusBadge(s.status)}</td>
+            <td>${s.participant_count ?? 0}</td>
+            <td style="white-space:nowrap">
+              <button class="btn-secondary" style="padding:5px 10px;font-size:12px" onclick="robrunShowSession(${s.id})">👁️ تفاصيل</button>
+              <a class="btn-secondary" style="padding:5px 10px;font-size:12px" href="/api/robrun/history/${s.id}/export">⬇️ CSV</a>
+            </td>
+          </tr>`).join('')}
+        </tbody>
+      </table>`}
+      <div id="rb-session-details" style="margin-top:16px"></div>
+    </div>`;
+
+  robrunCache = await api('/api/robrun/state');
+}
+
+async function robrunShowSession(id) {
+  const box = document.getElementById('rb-session-details');
+  if (!box) return;
+  box.innerHTML = '<div class="loader">جارٍ تحميل التفاصيل...</div>';
+  try {
+    const data = await api(`/api/robrun/history/${id}`);
+    const s = data.session;
+    const participants = data.participants || [];
+    box.innerHTML = `
+      <div class="panel" style="background:var(--bg-elev-2)">
+        <div class="panel-header"><div class="panel-title">الجلسة #${s.id} · ${robrunStatusBadge(s.status)}</div></div>
+        <div class="grid">
+          <div class="card"><div class="label">🔑 الكود</div><div class="value" style="font-size:16px;font-family:monospace">${escapeHtml(s.server_code || '—')}</div></div>
+          <div class="card"><div class="label">🚀 البداية</div><div class="value" style="font-size:13px">${formatDate(s.started_at)}</div></div>
+          <div class="card"><div class="label">🏁 النهاية</div><div class="value" style="font-size:13px">${s.ended_at ? formatDate(s.ended_at) : '—'}</div></div>
+          <div class="card"><div class="label">⏱️ المدة</div><div class="value" style="font-size:16px">${escapeHtml(s.duration || '—')}</div></div>
+          <div class="card"><div class="label">👥 المشاركون</div><div class="value">${participants.length}</div></div>
+        </div>
+        ${participants.length === 0 ? '<div class="empty">لا يوجد مشاركون في هذه الجلسة.</div>' : `
+        <table class="table" style="margin-top:12px"><thead><tr><th>العضو</th><th>Username</th><th>User ID</th><th>الانضمام</th><th>المصدر</th></tr></thead><tbody>
+          ${participants.map((p) => `<tr>
+            <td>${escapeHtml(p.display_name || p.username || p.user_id)}</td>
+            <td>${p.username ? '@' + escapeHtml(p.username) : '—'}</td>
+            <td><code>${escapeHtml(p.user_id)}</code></td>
+            <td>${formatDate(p.joined_at)}</td>
+            <td>${escapeHtml(p.registration_source)}</td>
+          </tr>`).join('')}
+        </tbody></table>`}
+      </div>`;
+    box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  } catch (e) {
+    box.innerHTML = `<div class="panel-desc" style="color:var(--danger)">${escapeHtml(e.message)}</div>`;
+  }
+}
+
+// ============================================================
 // Router
 // ============================================================
 const pages = {
@@ -2564,6 +3402,10 @@ const pages = {
   emojis: { title: 'Emoji Manager', subtitle: 'إدارة الإيموجيات', fn: pageEmojis },
   builder: { title: 'Message Builder', subtitle: 'إنشاء رسائل Discord', fn: pageBuilder },
     'movie-customizer': { title: 'Movie Night Customizer', subtitle: 'تخصيص رسائل وإيموجيات السينما', fn: pageMovieCustomizer },
+  robrun: { title: 'Robrun Manager', subtitle: 'إدارة سيرفر Robrun بدورة 7 أيام', fn: pageRobrun },
+  'robrun-customize': { title: 'Robrun Customization', subtitle: 'تخصيص نصوص وإيموجيات وصورة اللوحة', fn: pageRobrunCustomize },
+  'robrun-participants': { title: 'Robrun Participants', subtitle: 'إدارة المشاركين', fn: pageRobrunParticipants },
+  'robrun-history': { title: 'Robrun History', subtitle: 'سجل الجلسات السابقة', fn: pageRobrunHistory },
   settings: { title: 'Settings', subtitle: 'معلومات النظام', fn: pageSettings },
 };
 

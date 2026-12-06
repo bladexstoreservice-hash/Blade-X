@@ -26,6 +26,7 @@ import { TEXT_REGISTRY, COLOR_REGISTRY, initTextRegistry } from './textRegistry.
 import { seedEmojiDefaults, setEmojiClient, initEmojiRegistry } from './emojiRegistry.js';
 import { startDashboard } from './dashboard.js';
 import { amongUsCommand, initAmongUs, registerAmongUs } from './amongus/index.js';
+import { initRobrun, registerRobrun } from './robrun/index.js';
 
 const client = new Client({
   intents: [
@@ -212,6 +213,7 @@ async function main(): Promise<void> {
   console.log('[Blade X] Starting application...');
   await initDatabase();
   await initAmongUs();
+  await initRobrun();
 
   if (process.argv.includes('--deploy-commands')) {
     await deployCommands();
@@ -242,6 +244,7 @@ async function main(): Promise<void> {
   registerMediaShow(client);
   registerSupport(client);
   registerAmongUs(client);
+  registerRobrun(client);
   setMovieClient(client);
   setWelcomeClient(client);
 

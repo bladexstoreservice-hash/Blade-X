@@ -1,0 +1,224 @@
+// ============================================================
+// Robrun Manager — integration tests (isolated local libSQL file)
+// Run with: npm run test:robrun
+// ============================================================
+// SAFETY: this test never touches the production Turso database.
+// It points TURSO_DATABASE_URL at a temporary local `file:` database
+// before importing any project module, so initDatabase() creates its
+// schema there instead.
+// ============================================================
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+const tempDir = mkdtempSync(join(tmpdir(), 'bladex-robrun-test-'));
+const dbFile = join(tempDir, 'robrun-test.db').replace(/\\/g, '/');
+process.env.TURSO_DATABASE_URL = `file:${dbFile}`;
+process.env.TURSO_AUTH_TOKEN = 'local-test-token';
+
+const { initDatabase } = await import('../src/database.js');
+const robrunDb = await import('../src/robrun/database.js');
+const panel = await import('../src/robrun/panel.js');
+const types = await import('../src/robrun/types.js');
+
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+
+let passed = 0;
+function test(name: string, fn: () => Promise<void> | void): Promise<void> {
+  return Promise.resolve(fn()).then(() => {
+    passed++;
+    console.log(`  ✅ ${name}`);
+  });
+}
+
+function cleanup(): void {
+  // libSQL may keep the file handle open on Windows; deletion is best-effort.
+  try {
+    rmSync(tempDir, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    console.log(`   (temp dir left behind: ${tempDir})`);
+  }
+}
+
+async function main(): Promise<void> {
+  console.log('🧪 Robrun Manager — isolated database + panel tests');
+  console.log(`   DB: ${dbFile}`);
+
+  await initDatabase();
+  await robrunDb.initRobrunDatabase();
+
+  await test('idempotent init: running the migration twice is safe', async () => {
+    await robrunDb.initRobrunDatabase();
+  });
+
+  await test('default settings are seeded and merge with defaults', async () => {
+    const s = await robrunDb.getRobrunSettings();
+    assert.equal(s.title, 'Robrun');
+    assert.equal(s.max_participants, 0);
+    assert.equal(s.has_image, false);
+    assert.equal(s.texts.code, types.DEFAULT_TEXTS.code);
+    assert.equal(s.emojis.title, types.DEFAULT_EMOJIS.title);
+  });
+
+  await test('settings patch persists text, emoji, button and limit changes', async () => {
+    const s = await robrunDb.saveRobrunSettings({
+      title: 'Blade Robrun',
+      title_emoji: '<:rb:123456789012345678>',
+      description: 'Test description {server_code}',
+      footer_text: '-# Test Footer',
+      button_label: 'Join Now',
+      button_emoji: '🎮',
+      button_style: 'Success',
+      button_inactive_label: 'Closed',
+      button_inactive_emoji: '🔒',
+      server_code: 'TEST-777',
+      max_participants: 2,
+      texts: { members: 'Members: {joined_count}', status_active: 'مفتوح' },
+      emojis: { members: '👥', time: '⏳' },
+    });
+    assert.equal(s.title, 'Blade Robrun');
+    assert.equal(s.button_style, 'Success');
+    assert.equal(s.server_code, 'TEST-777');
+    assert.equal(s.max_participants, 2);
+    assert.equal(s.texts.members, 'Members: {joined_count}');
+    assert.equal(s.texts.status_active, 'مفتوح');
+    assert.equal(s.emojis.members, '👥');
+    // untouched defaults survive the merge
+    assert.equal(s.texts.age, types.DEFAULT_TEXTS.age);
+  });
+
+  await test('image bytes round-trip through Turso BLOB and clear cleanly', async () => {
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    await robrunDb.setRobrunImage(png, 'image/png');
+    const loaded = await robrunDb.getRobrunImage();
+    assert.equal(loaded.mime, 'image/png');
+    assert.ok(loaded.data && Buffer.compare(loaded.data, png) === 0);
+    const withImage = await robrunDb.getRobrunSettings();
+    assert.equal(withImage.has_image, true);
+    assert.equal(withImage.image_url, null);
+    await robrunDb.setRobrunImage(null, null);
+    assert.equal((await robrunDb.getRobrunSettings()).has_image, false);
+  });
+
+  const startedAt = Date.UTC(2026, 0, 1, 0, 0, 0);
+  let sessionId = 0;
+
+  await test('session start stores started_at and expires_at exactly 168h later', async () => {
+    const s = await robrunDb.createRobrunSession({
+      guildId: process.env.GUILD_ID!,
+      serverCode: 'TEST-777',
+      startedAt,
+      createdBy: 'tester',
+      panelChannelId: '123456789012345678',
+    });
+    sessionId = s.id;
+    assert.equal(s.started_at, startedAt);
+    assert.equal(s.expires_at, startedAt + 7 * DAY);
+    assert.equal(s.expires_at - s.started_at, 168 * HOUR);
+    assert.equal(s.status, 'active');
+    const active = await robrunDb.getActiveRobrunSession();
+    assert.equal(active?.id, s.id);
+  });
+
+  await test('participants: unique per session, capacity enforced, count from DB', async () => {
+    const base = { sessionId, maxParticipants: 2 };
+    assert.equal(await robrunDb.addRobrunParticipant({ ...base, userId: '111111111111111111', username: 'a' }), 'added');
+    assert.equal(await robrunDb.addRobrunParticipant({ ...base, userId: '111111111111111111', username: 'a' }), 'duplicate');
+    assert.equal(await robrunDb.addRobrunParticipant({ ...base, userId: '222222222222222222', username: 'b' }), 'added');
+    assert.equal(await robrunDb.addRobrunParticipant({ ...base, userId: '333333333333333333', username: 'c' }), 'full');
+    assert.equal(await robrunDb.countRobrunParticipants(sessionId), 2);
+    const list = await robrunDb.listRobrunParticipants(sessionId);
+    assert.deepEqual(list.map((p) => p.username), ['a', 'b']);
+  });
+
+  await test('participant removal only affects the given session', async () => {
+    assert.equal(await robrunDb.removeRobrunParticipant(sessionId, '222222222222222222'), true);
+    assert.equal(await robrunDb.removeRobrunParticipant(sessionId, '222222222222222222'), false);
+    assert.equal(await robrunDb.countRobrunParticipants(sessionId), 1);
+  });
+
+  await test('expiry reconciliation flips active sessions to expired from DB state', async () => {
+    await robrunDb.forceExpireRobrunSession(sessionId, Date.now() - 1000);
+    const flipped = await robrunDb.expireDueRobrunSessions();
+    assert.equal(flipped, 1);
+    const s = await robrunDb.getRobrunSession(sessionId);
+    assert.equal(s?.status, 'expired');
+    assert.equal(s?.ended_at, s?.expires_at);
+    assert.equal(await robrunDb.expireDueRobrunSessions(), 0);
+    assert.equal(await robrunDb.getActiveRobrunSession(), undefined);
+  });
+
+  await test('end + history keep full session snapshots', async () => {
+    const second = await robrunDb.createRobrunSession({
+      guildId: process.env.GUILD_ID!,
+      serverCode: 'SECOND',
+      startedAt: startedAt + 8 * DAY,
+    });
+    await robrunDb.endRobrunSession(second.id, 'ended', 'manual:tester');
+    const details = await robrunDb.getRobrunSessionDetails(second.id);
+    assert.equal(details?.session.status, 'ended');
+    assert.equal(details?.session.end_reason, 'manual:tester');
+    assert.ok(details?.session.ended_at);
+
+    const history = await robrunDb.listRobrunSessions(process.env.GUILD_ID!, 100);
+    assert.equal(history.length, 2);
+    assert.equal(history[0].id, second.id); // newest first
+    const duration = panel.formatSessionDuration(details!.session);
+    assert.match(duration, /^\d+[dhm]/);
+  });
+
+  await test('database reuses one panel message id per session', async () => {
+    const latest = await robrunDb.getLatestRobrunSession();
+    assert.ok(latest);
+    await robrunDb.updateRobrunSessionPanel(latest!.id, '123456789012345678', '111111111111111111');
+    await robrunDb.setRobrunPanelMessageId('111111111111111111');
+    await robrunDb.updateRobrunSessionPanel(latest!.id, '123456789012345678', '999999999999999999');
+    const after = await robrunDb.getRobrunSession(latest!.id);
+    assert.equal(after?.panel_message_id, '999999999999999999');
+    assert.equal((await robrunDb.getRobrunSettings()).panel_message_id, '111111111111111111');
+  });
+
+  await test('renderTemplate removes unknown/null variables, keeps known ones', () => {
+    const out = panel.renderTemplate('Hi {name} {missing} {empty}', { name: 'Blade', empty: null });
+    assert.equal(out, 'Hi Blade');
+    assert.equal(panel.renderTemplate('{a}-{b}', { a: 1, b: 2 }), '1-2');
+  });
+
+  await test('time maths: 7-day window renders age/remaining as days + hours', () => {
+    const t = panel.formatAgeAndRemaining(3.5 * DAY, 3.5 * DAY);
+    assert.equal(t.age, '3 Days, 12 Hours');
+    assert.equal(t.remaining, '3 Days, 12 Hours');
+    assert.equal(t.ageDays, 3);
+    assert.equal(t.remainingHours, 12);
+  });
+
+  await test('effective status: time-based expiry does not need a scheduler', () => {
+    const active = { id: 1, guild_id: 'g', server_code: 'x', status: 'active' as const, started_at: 0, expires_at: 100, ended_at: null, end_reason: null, panel_channel_id: null, panel_message_id: null, created_by: null, created_at: 0 };
+    assert.equal(panel.getEffectiveStatus(active, 99), 'active');
+    assert.equal(panel.getEffectiveStatus(active, 100), 'expired');
+    assert.equal(panel.getEffectiveStatus({ ...active, status: 'ended' }, 50), 'ended');
+    assert.equal(panel.getEffectiveStatus(null, 50), 'unavailable');
+  });
+
+  await test('only Robrun tables are added by the module', async () => {
+    const { dbClient } = await import('../src/database.js');
+    const tables = await dbClient.execute("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'robrun_%' ORDER BY name");
+    assert.deepEqual(tables.rows.map((r) => String(r.name)), [
+      'robrun_participants',
+      'robrun_sessions',
+      'robrun_settings',
+    ]);
+  });
+
+  console.log(`\n✅ ${passed} Robrun tests passed.`);
+  cleanup();
+  process.exit(0);
+}
+
+main().catch((e) => {
+  console.error('\n❌ Robrun tests FAILED:', e);
+  cleanup();
+  process.exit(1);
+});

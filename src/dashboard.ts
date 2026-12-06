@@ -40,6 +40,7 @@ import { saveConfig as saveNukeConfig, runAntiNukeSimulation } from './antiNuke.
 import { updateSelfRoleFull, publishRolePanel } from './selfRoles.js';
 import { getStorageUsage } from './mediaStorage.js';
 import { invalidateMediaEmojiCache } from './mediaShow.js';
+import { registerRobrunRoutes } from './robrun/dashboard.js';
 
 const app = express();
 app.set('trust proxy', 1);
@@ -979,6 +980,11 @@ app.get('/api/spam/session/:id', requireAuth, async (req: Request, res: Response
     res.json({ ...s, messages: await getSpamSessionMessages(s.id) });
   } catch (e: any) { res.status(500).json({ error: e?.message ?? 'failed' }); }
 });
+
+// ============================================================
+// Robrun Manager (independent module — mounted before SPA fallback)
+// ============================================================
+registerRobrunRoutes(app, requireAuth);
 
 // ============================================================
 // SPA fallback
