@@ -43,6 +43,48 @@ function cleanup(): void {
   }
 }
 
+/** Minimal Discord double: one text channel with fetch/send/edit messages. */
+function makeFakeDiscord(channelId: string) {
+  const messages = new Map<string, any>();
+  let nextId = 900000000000000001n;
+  const channel: any = {
+    id: channelId,
+    name: 'robrun-panel',
+    isTextBased: () => true,
+    isDMBased: () => false,
+    permissionsFor: () => ({ has: () => true }),
+    messages: {
+      fetch: async (id: string) => {
+        const msg = messages.get(id);
+        if (!msg) throw new Error('Unknown Message');
+        return msg;
+      },
+    },
+    send: async (payload: any) => {
+      const id = String(nextId++);
+      const msg: any = { id, payload, edit: async (next: any) => { msg.payload = next; } };
+      messages.set(id, msg);
+      return msg;
+    },
+  };
+  const guild: any = {
+    name: 'Test Guild',
+    emojis: { cache: new Map() },
+    channels: { cache: new Map([[channelId, channel]]) },
+    members: { me: { id: '999999999999999999' }, cache: new Map() },
+  };
+  const client: any = {
+    guilds: { cache: new Map([[process.env.GUILD_ID!, guild]]) },
+    isReady: () => true,
+  };
+  return { client, channel, messages };
+}
+
+function panelJson(message: any): string {
+  const components = message?.payload?.components ?? [];
+  return JSON.stringify(components.map((c: any) => (typeof c.toJSON === 'function' ? c.toJSON() : c)));
+}
+
 async function main(): Promise<void> {
   console.log('🧪 Robrun Manager — isolated database + panel tests');
   console.log(`   DB: ${dbFile}`);
@@ -236,6 +278,116 @@ async function main(): Promise<void> {
     assert.equal(panel.getEffectiveStatus(active, 100), 'expired');
     assert.equal(panel.getEffectiveStatus({ ...active, status: 'ended' }, 50), 'ended');
     assert.equal(panel.getEffectiveStatus(null, 50), 'unavailable');
+  });
+
+  await test('inactive panel contains only the no-server line', async () => {
+    const settings = await robrunDb.getRobrunSettings();
+    const fake = makeFakeDiscord('123456789012345678');
+    const now = Date.now();
+    const base = {
+      id: 99, guild_id: process.env.GUILD_ID!, server_code: 'INACTIVE',
+      status: 'active' as const, started_at: now - DAY, expires_at: now + DAY,
+      ended_at: null, end_reason: null, panel_channel_id: null,
+      panel_message_id: null, created_by: null, created_at: now,
+    };
+    const variants = [
+      null,
+      { ...base, status: 'expired' as const, expires_at: now - 1, ended_at: now - 1 },
+      { ...base, status: 'ended' as const, ended_at: now },
+    ];
+    for (const session of variants) {
+      const view = panel.buildRobrunPanelPayload({
+        client: fake.client, settings, session, joinedCount: 5,
+        image: { data: null, mime: null },
+      });
+      const json = JSON.stringify(view.container.toJSON());
+      assert.match(json, /Currently no server/);
+      assert.doesNotMatch(json, /Members Joined|Members:|Server Age|Remaining|Server Code|Join Now|robrun:join/);
+      assert.equal(view.files.length, 0);
+      assert.equal(view.isActive, false);
+    }
+  });
+
+  await test('active panel keeps title, image slot, counters, status and Join button', async () => {
+    const settings = await robrunDb.getRobrunSettings();
+    const fake = makeFakeDiscord('123456789012345678');
+    const now = Date.now();
+    const session = {
+      id: 100, guild_id: process.env.GUILD_ID!, server_code: 'ACTIVE-1',
+      status: 'active' as const, started_at: now, expires_at: now + 7 * DAY,
+      ended_at: null, end_reason: null, panel_channel_id: null,
+      panel_message_id: null, created_by: null, created_at: now,
+    };
+    const view = panel.buildRobrunPanelPayload({
+      client: fake.client, settings, session, joinedCount: 3,
+      image: { data: null, mime: null },
+    });
+    const json = JSON.stringify(view.container.toJSON());
+    assert.match(json, /Blade Robrun/);
+    assert.match(json, /Members: 3/);
+    assert.match(json, /Server Age/);
+    assert.match(json, /Remaining/);
+    assert.match(json, /مفتوح/);
+    assert.match(json, /robrun:join/);
+    assert.equal(view.isActive, true);
+  });
+
+  await test('one panel message survives start/end/restart/expiry and is recreated once if deleted', async () => {
+    const channelId = '123456789012345678';
+    const fake = makeFakeDiscord(channelId);
+    await robrunDb.saveRobrunSettings({ channel_id: channelId, panel_message_id: null });
+
+    const first = await manager.refreshRobrunPanel(fake.client);
+    assert.equal(first.ok, true, first.error);
+    assert.equal(fake.messages.size, 1);
+    const firstId = [...fake.messages.keys()][0];
+    assert.match(panelJson(fake.messages.get(firstId)), /Currently no server/);
+
+    const started = await manager.startRobrunServer(fake.client, 'tester');
+    assert.equal(started.ok, true, started.error);
+    assert.equal(fake.messages.size, 1);
+    assert.deepEqual([...fake.messages.keys()], [firstId]);
+    assert.match(panelJson(fake.messages.get(firstId)), /Members:/);
+    assert.match(panelJson(fake.messages.get(firstId)), /robrun:join/);
+
+    const ended = await manager.endRobrunServer(fake.client, 'manual', 'tester');
+    assert.equal(ended.ok, true, ended.error);
+    assert.equal(fake.messages.size, 1);
+    assert.deepEqual([...fake.messages.keys()], [firstId]);
+    assert.match(panelJson(fake.messages.get(firstId)), /Currently no server/);
+    assert.doesNotMatch(panelJson(fake.messages.get(firstId)), /Members:|Server Age|Remaining|robrun:join/);
+
+    const restarted = await manager.restartRobrunServer(fake.client, 'tester');
+    assert.equal(restarted.ok, true, restarted.error);
+    assert.equal(fake.messages.size, 1);
+    assert.deepEqual([...fake.messages.keys()], [firstId]);
+    assert.match(panelJson(fake.messages.get(firstId)), /robrun:join/);
+
+    // Bot restart: the maintenance sweep restores and updates the same message.
+    await manager.runRobrunMaintenance(fake.client, true);
+    assert.equal(fake.messages.size, 1);
+    assert.deepEqual([...fake.messages.keys()], [firstId]);
+
+    const active = await robrunDb.getActiveRobrunSession();
+    assert.ok(active);
+    await robrunDb.forceExpireRobrunSession(active!.id, Date.now() - 1_000);
+    const expired = await manager.refreshRobrunPanel(fake.client);
+    assert.equal(expired.ok, true, expired.error);
+    assert.equal(fake.messages.size, 1);
+    assert.match(panelJson(fake.messages.get(firstId)), /Currently no server/);
+
+    // Concurrent refreshes must never create a second panel.
+    await Promise.all([manager.refreshRobrunPanel(fake.client), manager.refreshRobrunPanel(fake.client)]);
+    assert.equal(fake.messages.size, 1);
+
+    // Manual deletion: exactly one replacement, with the new id persisted.
+    fake.messages.delete(firstId);
+    const recreated = await manager.refreshRobrunPanel(fake.client);
+    assert.equal(recreated.ok, true, recreated.error);
+    assert.equal(fake.messages.size, 1);
+    const secondId = [...fake.messages.keys()][0];
+    assert.notEqual(secondId, firstId);
+    assert.equal((await robrunDb.getRobrunSettings()).panel_message_id, secondId);
   });
 
   await test('only Robrun tables are added by the module', async () => {

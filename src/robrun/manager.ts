@@ -139,10 +139,12 @@ let lastPanelSignature: string | null = null;
 /** Content-only signature: skips redundant edits when nothing visible changed. */
 function panelContentSignature(
   settings: RobrunSettings,
-  session: RobrunSession,
+  session: RobrunSession | null,
   joinedCount: number,
   now = Date.now(),
 ): string {
+  // Any non-active state renders the same single no-server line.
+  if (!session || getEffectiveStatus(session, now) !== 'active') return 'no-server';
   // Age/remaining are displayed in days + hours, so refresh when the
   // rendered hour changes even if no other field changed.
   const endAt = session.ended_at ?? (session.status === 'active' ? Math.min(now, session.expires_at) : session.expires_at);
@@ -177,7 +179,7 @@ function panelContentSignature(
 
 async function publishPanelInner(
   client: Client,
-  session: RobrunSession,
+  session: RobrunSession | null,
   opts: {
     targetChannelId?: string | null;
     forceNew?: boolean;
@@ -186,7 +188,7 @@ async function publishPanelInner(
   } = {},
 ): Promise<{ ok: boolean; error?: string; messageId?: string; channelId?: string; created?: boolean }> {
   const settings = await getRobrunSettings();
-  const targetChannelId = opts.targetChannelId || session.panel_channel_id || settings.channel_id;
+  const targetChannelId = opts.targetChannelId || session?.panel_channel_id || settings.channel_id;
   const validation = validateRobrunChannel(client, targetChannelId ?? null);
   if (!validation.ok || !validation.channelId) return { ok: false, error: validation.error };
 
@@ -194,11 +196,11 @@ async function publishPanelInner(
   if (!channel) return { ok: false, error: 'تعذّر الوصول إلى القناة النصية.' };
 
   const [joinedCount, image] = await Promise.all([
-    countRobrunParticipants(session.id),
+    session ? countRobrunParticipants(session.id) : Promise.resolve(0),
     getRobrunImage(),
   ]);
 
-  const freshSession = (await getRobrunSession(session.id)) ?? session;
+  const freshSession = session ? ((await getRobrunSession(session.id)) ?? session) : null;
 
   const view: RobrunPanelView = buildRobrunPanelPayload({
     client,
@@ -209,9 +211,8 @@ async function publishPanelInner(
   });
   const payload = buildRobrunPayload(view);
 
-  const sameChannel = validation.channelId === session.panel_channel_id;
   const candidateIds = [
-    session.panel_message_id,
+    session?.panel_message_id,
     settings.panel_message_id,
   ].filter((v, i, arr): v is string => !!v && arr.indexOf(v) === i);
 
@@ -242,7 +243,7 @@ async function publishPanelInner(
     return { ok: false, error: e?.message ?? 'failed to publish panel' };
   }
 
-  await updateRobrunSessionPanel(session.id, validation.channelId, messageId);
+  if (freshSession) await updateRobrunSessionPanel(freshSession.id, validation.channelId, messageId);
   await saveRobrunSettings({ panel_message_id: messageId, channel_id: validation.channelId });
   lastPanelSignature = panelContentSignature(settings, freshSession, joinedCount);
 
@@ -267,7 +268,7 @@ async function publishPanelInner(
 
 export async function publishRobrunPanel(
   client: Client,
-  session: RobrunSession,
+  session: RobrunSession | null,
   opts: Parameters<typeof publishPanelInner>[2] = {},
 ): Promise<{ ok: boolean; error?: string; messageId?: string; channelId?: string; created?: boolean }> {
   return withPanelLock(() => publishPanelInner(client, session, opts));
@@ -280,10 +281,16 @@ export async function refreshRobrunPanel(client: Client): Promise<RobrunOperatio
 }>> {
   await expireDueRobrunSessions();
   const latest = await getLatestRobrunSession();
-  if (!latest) return { ok: false, error: 'لا توجد جلسة Robrun لنشر لوحتها. ابدأ سيرفرًا أولًا.' };
-  const res = await publishRobrunPanel(client, latest);
+  const res = await publishRobrunPanel(client, latest ?? null);
   if (!res.ok) return { ok: false, error: res.error };
-  return { ok: true, data: { messageId: res.messageId, channelId: res.channelId, status: latest.status } };
+  return {
+    ok: true,
+    data: {
+      messageId: res.messageId,
+      channelId: res.channelId,
+      status: latest ? getEffectiveStatus(latest) : 'unavailable',
+    },
+  };
 }
 
 export async function moveRobrunPanel(
@@ -299,8 +306,15 @@ export async function moveRobrunPanel(
   const latest = await getLatestRobrunSession();
 
   if (!latest) {
-    await saveRobrunSettings({ channel_id: channelId, panel_message_id: null });
-    return { ok: true, data: { channelId } };
+    // No session yet: still keep exactly one panel, in the new channel.
+    const moved = await publishRobrunPanel(client, null, {
+      targetChannelId: channelId,
+      forceNew: previousChannelId !== channelId,
+      previousChannelId,
+      previousMessageId,
+    });
+    if (!moved.ok) return { ok: false, error: moved.error };
+    return { ok: true, data: { messageId: moved.messageId, channelId, created: moved.created } };
   }
 
   const res = await publishRobrunPanel(client, latest, {
@@ -354,7 +368,8 @@ async function startRobrunServerInner(
     panelChannelId: channelId,
   });
 
-  const res = await publishRobrunPanel(client, session, { targetChannelId: channelId, forceNew: true });
+  // Reuse the existing panel message; only a missing message creates a new one.
+  const res = await publishRobrunPanel(client, session, { targetChannelId: channelId });
   if (!res.ok) {
     await endRobrunSession(session.id, 'ended', 'publish_failed');
     return { ok: false, error: `تم إنشاء الجلسة لكن فشل نشر اللوحة: ${res.error}` };
@@ -422,7 +437,7 @@ async function restartRobrunServerInner(
     panelChannelId: settings.channel_id,
   });
 
-  const res = await publishRobrunPanel(client, session, { targetChannelId: settings.channel_id, forceNew: true });
+  const res = await publishRobrunPanel(client, session, { targetChannelId: settings.channel_id });
   if (!res.ok) {
     await endRobrunSession(session.id, 'ended', 'publish_failed');
     return { ok: false, error: `تم إنشاء الجلسة لكن فشل نشر اللوحة: ${res.error}` };
@@ -787,31 +802,37 @@ export async function runRobrunMaintenance(client: Client, forceRefresh = false)
   try {
     const expiredCount = await expireDueRobrunSessions();
     const latest = await getLatestRobrunSession();
-    if (!latest) { lastPanelSignature = null; scheduleExpiryCheck(client, null); return; }
-    scheduleExpiryCheck(client, latest);
+    scheduleExpiryCheck(client, latest ?? null);
 
     const settings = await getRobrunSettings();
-    const joinedCount = latest.participant_count ?? (await countRobrunParticipants(latest.id));
+    const joinedCount = latest
+      ? (latest.participant_count ?? (await countRobrunParticipants(latest.id)))
+      : 0;
+
+    // The single panel message is tracked by the session first, then settings
+    // (which survives restarts and sessions being created/ended).
+    const panelChannelId = latest?.panel_channel_id ?? settings.channel_id;
+    const panelMessageId = latest?.panel_message_id ?? settings.panel_message_id;
 
     // A deleted panel must be recreated exactly once, not duplicated.
     let panelMissing = false;
-    if (latest.panel_message_id && latest.panel_channel_id) {
-      const channel = await fetchTextChannel(client, latest.panel_channel_id);
+    if (panelMessageId && panelChannelId) {
+      const channel = await fetchTextChannel(client, panelChannelId);
       if (!channel) panelMissing = true;
       else {
-        const msg = await channel.messages.fetch(latest.panel_message_id).catch(() => null);
+        const msg = await channel.messages.fetch(panelMessageId).catch(() => null);
         if (!msg) panelMissing = true;
       }
     } else if (settings.channel_id) {
       panelMissing = true;
     }
 
-    const signature = panelContentSignature(settings, latest, joinedCount);
+    const signature = panelContentSignature(settings, latest ?? null, joinedCount);
     const shouldRefresh =
       forceRefresh || expiredCount > 0 || panelMissing || signature !== lastPanelSignature;
 
-    if (shouldRefresh) {
-      const res = await publishRobrunPanel(client, latest);
+    if (shouldRefresh && settings.channel_id) {
+      const res = await publishRobrunPanel(client, latest ?? null);
       if (!res.ok) console.warn('[Robrun] ⚠️ maintenance panel refresh:', res.error);
     }
   } catch (e) {

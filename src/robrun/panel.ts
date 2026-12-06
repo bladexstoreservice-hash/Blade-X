@@ -27,6 +27,9 @@ export interface RobrunPanelView {
   isActive: boolean;
 }
 
+/** The only content shown while no Robrun session is active. */
+export const ROBRUN_NO_SERVER_LINE = '🔴 **Server Status:** Currently no server';
+
 type RobrunEffectiveStatus = 'active' | 'expired' | 'ended' | 'unavailable';
 
 function getGuild(client: Client) {
@@ -180,12 +183,22 @@ export function buildRobrunPanelPayload(input: {
   const { client, settings, session, joinedCount, image } = input;
   const now = input.now ?? Date.now();
   const status = getEffectiveStatus(session, now);
+
+  // Inactive/expired/ended panels contain exactly one line and nothing else:
+  // no title, image, members, age, remaining, code, footer or Join button.
+  if (status !== 'active') {
+    const empty = new ContainerBuilder();
+    empty.setAccentColor(0xed4245);
+    empty.addTextDisplayComponents(new TextDisplayBuilder().setContent(ROBRUN_NO_SERVER_LINE));
+    return { container: empty, files: [], isActive: false };
+  }
+
   const vars = buildSessionVariables({ client, settings, session, joinedCount, status, now });
-  const isActive = status === 'active';
+  const isActive = true;
   const files: AttachmentBuilder[] = [];
 
   const container = new ContainerBuilder();
-  container.setAccentColor(isActive ? 0x57f287 : status === 'unavailable' ? 0x636366 : 0xed4245);
+  container.setAccentColor(0x57f287);
 
   // 1) Header
   const titleEmoji = resolveEmoji(client, settings.title_emoji || settings.emojis.title);
@@ -228,35 +241,18 @@ export function buildRobrunPanelPayload(input: {
   // 4) Details
   const lines: string[] = [];
 
-  if (isActive) {
-    const code = (session?.server_code || settings.server_code || '').replace(/```/g, '').trim();
-    if (code) {
-      const codeText = renderTemplate(settings.texts.code, { ...vars, server_code: code });
-      if (codeText) lines.push(codeText);
-    }
+  const code = (session?.server_code || settings.server_code || '').replace(/```/g, '').trim();
+  if (code) {
+    const codeText = renderTemplate(settings.texts.code, { ...vars, server_code: code });
+    if (codeText) lines.push(codeText);
   }
 
-  if (status !== 'unavailable') {
-    const membersLine = renderTemplate(settings.texts.members, vars);
-    const ageLine = renderTemplate(settings.texts.age, vars);
-    const remainingLine = renderTemplate(settings.texts.remaining, vars);
-    const statusLine = renderTemplate(settings.texts.status, vars);
-    for (const line of [membersLine, ageLine, remainingLine, statusLine]) {
-      if (line) lines.push(line);
-    }
-  } else {
-    const statusLine = renderTemplate(settings.texts.status, vars);
-    if (statusLine) lines.push(statusLine);
-    const unavailable = renderTemplate(settings.texts.unavailable, vars);
-    if (unavailable) lines.push(unavailable);
-  }
-
-  if (status === 'expired') {
-    const expired = renderTemplate(settings.texts.expired, vars);
-    if (expired) lines.push(expired);
-  } else if (status === 'ended') {
-    const ended = renderTemplate(settings.texts.ended, vars);
-    if (ended) lines.push(ended);
+  const membersLine = renderTemplate(settings.texts.members, vars);
+  const ageLine = renderTemplate(settings.texts.age, vars);
+  const remainingLine = renderTemplate(settings.texts.remaining, vars);
+  const statusLine = renderTemplate(settings.texts.status, vars);
+  for (const line of [membersLine, ageLine, remainingLine, statusLine]) {
+    if (line) lines.push(line);
   }
 
   const details = lines.filter(Boolean).join('\n\n').slice(0, 3900);
@@ -267,14 +263,13 @@ export function buildRobrunPanelPayload(input: {
   container.addSeparatorComponents(new SeparatorBuilder().setDivider(true).setSpacing(1));
 
   // 5) Join button (fixed customId — never user-configurable)
-  const label = (isActive ? settings.button_label : settings.button_inactive_label || settings.button_label || 'Join Server').slice(0, 80);
-  const emojiRaw = isActive ? (settings.button_emoji || settings.emojis.join) : (settings.button_inactive_emoji || '');
-  const emoji = resolveEmoji(client, emojiRaw);
+  const label = (settings.button_label || 'Join Server').slice(0, 80);
+  const emoji = resolveEmoji(client, settings.button_emoji || settings.emojis.join);
   const button = new ButtonBuilder()
     .setCustomId('robrun:join')
     .setLabel(label || 'Join Server')
-    .setStyle(isActive ? toButtonStyle(settings.button_style) : ButtonStyle.Secondary)
-    .setDisabled(!isActive);
+    .setStyle(toButtonStyle(settings.button_style))
+    .setDisabled(false);
   if (emoji) {
     try { button.setEmoji(emoji); } catch { /* ignore invalid emoji */ }
   }

@@ -303,12 +303,10 @@ export function registerRobrunRoutes(app: Express, requireAuth: RequestHandler):
         panelUpdated = !!codeResult.data?.panelUpdated;
         panelError = codeResult.data?.panelError;
       } else {
-        const latest = await getLatestRobrunSession();
-        if (latest) {
-          const result = await refreshRobrunPanel(getClient());
-          panelUpdated = result.ok;
-          panelError = result.error;
-        }
+        // Refresh the same panel even when no session exists (no-server state).
+        const result = await refreshRobrunPanel(getClient());
+        panelUpdated = result.ok;
+        panelError = result.error;
       }
 
       const state = await getRobrunState();
