@@ -20,6 +20,7 @@ process.env.TURSO_AUTH_TOKEN = 'local-test-token';
 const { initDatabase } = await import('../src/database.js');
 const robrunDb = await import('../src/robrun/database.js');
 const panel = await import('../src/robrun/panel.js');
+const manager = await import('../src/robrun/manager.js');
 const types = await import('../src/robrun/types.js');
 
 const HOUR = 3_600_000;
@@ -178,6 +179,41 @@ async function main(): Promise<void> {
     const after = await robrunDb.getRobrunSession(latest!.id);
     assert.equal(after?.panel_message_id, '999999999999999999');
     assert.equal((await robrunDb.getRobrunSettings()).panel_message_id, '111111111111111111');
+  });
+
+  await test('join messages render variables instead of literal {joined_count}', async () => {
+    const active = await robrunDb.createRobrunSession({
+      guildId: process.env.GUILD_ID!,
+      serverCode: 'JOIN-1',
+      startedAt: Date.now(),
+    });
+    const fakeClient = {
+      guilds: {
+        cache: new Map([[process.env.GUILD_ID!, {
+          name: 'Test Guild',
+          emojis: { cache: new Map() },
+        }]]),
+      },
+    } as any;
+
+    const first = await manager.joinRobrunSession(fakeClient, {
+      userId: '444444444444444444',
+      username: 'joiner',
+      displayName: 'Joiner',
+    });
+    assert.equal(first.outcome, 'added');
+    assert.equal(first.joinedCount, 1);
+    assert.doesNotMatch(first.message, /\{joined_count\}/);
+    assert.match(first.message, /Members Joined:\*\* 1/);
+
+    const again = await manager.joinRobrunSession(fakeClient, {
+      userId: '444444444444444444',
+      username: 'joiner',
+    });
+    assert.equal(again.outcome, 'duplicate');
+    assert.doesNotMatch(again.message, /\{\w+\}/);
+
+    await robrunDb.endRobrunSession(active.id, 'ended', 'test_cleanup');
   });
 
   await test('renderTemplate removes unknown/null variables, keeps known ones', () => {

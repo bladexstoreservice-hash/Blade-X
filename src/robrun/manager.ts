@@ -30,6 +30,7 @@ import {
   buildSessionVariables,
   formatSessionDuration,
   getEffectiveStatus,
+  renderTemplate,
   type RobrunPanelView,
 } from './panel.js';
 import {
@@ -451,6 +452,24 @@ export interface JoinResult {
   message: string;
 }
 
+/**
+ * Renders a join-result text with the same variables used by the panel.
+ * Without this, `{joined_count}` would be shown literally to the member.
+ */
+function renderJoinMessage(
+  client: Client,
+  settings: RobrunSettings,
+  session: RobrunSession | null,
+  joinedCount: number,
+  status: 'active' | 'expired' | 'ended' | 'unavailable',
+  key: string,
+): string {
+  const template = settings.texts[key] ?? '';
+  if (!template) return '';
+  const vars = buildSessionVariables({ client, settings, session, joinedCount, status });
+  return renderTemplate(template, vars);
+}
+
 export async function joinRobrunSession(
   client: Client,
   input: {
@@ -472,32 +491,42 @@ export async function joinRobrunSession(
   if (!active) {
     const latest = await getLatestRobrunSession();
     const outcome: JoinOutcome = latest ? (latest.status === 'expired' ? 'expired' : 'ended') : 'unavailable';
+    const status = outcome === 'unavailable' ? 'unavailable' : outcome === 'ended' ? 'ended' : 'expired';
     return {
       outcome,
-      joinedCount: 0,
-      message: settings.texts[outcome === 'expired' ? 'join_expired' : outcome === 'ended' ? 'join_expired' : 'join_unavailable'] ?? '',
+      joinedCount: latest?.participant_count ?? 0,
+      message: renderJoinMessage(
+        client,
+        settings,
+        latest ?? null,
+        latest?.participant_count ?? 0,
+        status,
+        outcome === 'unavailable' ? 'join_unavailable' : 'join_expired',
+      ),
     };
   }
 
   if (active.expires_at <= Date.now()) {
     await endRobrunSession(active.id, 'expired', 'expired', active.expires_at);
-    const ended = await getRobrunSession(active.id);
-    if (ended) await publishRobrunPanel(client, ended).catch(() => undefined);
+    const ended = (await getRobrunSession(active.id)) ?? active;
+    await publishRobrunPanel(client, ended).catch(() => undefined);
+    const joinedCount = await countRobrunParticipants(active.id);
     return {
       outcome: 'expired',
-      joinedCount: await countRobrunParticipants(active.id),
+      joinedCount,
       sessionId: active.id,
-      message: settings.texts.join_expired ?? '',
+      message: renderJoinMessage(client, settings, ended, joinedCount, 'expired', 'join_expired'),
     };
   }
 
   // Reject buttons that belong to an older panel/session.
   if (active.panel_message_id && input.messageId && input.messageId !== active.panel_message_id) {
+    const joinedCount = await countRobrunParticipants(active.id);
     return {
       outcome: 'stale',
-      joinedCount: await countRobrunParticipants(active.id),
+      joinedCount,
       sessionId: active.id,
-      message: settings.texts.join_unavailable ?? '',
+      message: renderJoinMessage(client, settings, active, joinedCount, 'active', 'join_unavailable'),
     };
   }
 
@@ -519,7 +548,7 @@ export async function joinRobrunSession(
       outcome: 'added',
       joinedCount,
       sessionId: active.id,
-      message: settings.texts.join_success ?? '',
+      message: renderJoinMessage(client, settings, active, joinedCount, 'active', 'join_success'),
     };
   }
   if (result === 'duplicate') {
@@ -527,14 +556,14 @@ export async function joinRobrunSession(
       outcome: 'duplicate',
       joinedCount,
       sessionId: active.id,
-      message: settings.texts.join_already ?? '',
+      message: renderJoinMessage(client, settings, active, joinedCount, 'active', 'join_already'),
     };
   }
   return {
     outcome: 'full',
     joinedCount,
     sessionId: active.id,
-    message: settings.texts.join_full ?? '',
+    message: renderJoinMessage(client, settings, active, joinedCount, 'active', 'join_full'),
   };
 }
 
